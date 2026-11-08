@@ -229,14 +229,23 @@ internal object OpenClawAuthProfileStore {
             val stateConflict = sourceState != null && targetState != null &&
                 !storedAuthRowsMatch(sourceState, targetState)
             if (!storeConflict && !stateConflict) return@withOperationLock false
+            val canonicalStorage = resolveAuthStorage(rootfsDir)
 
             val reconciledStore = if (storeConflict) {
-                mergeAuthStores(sourceStore!!.payload, targetStore!!.payload)
+                if (canonicalStorage.shared) {
+                    mergeAuthStores(targetStore!!.payload, sourceStore!!.payload)
+                } else {
+                    mergeAuthStores(sourceStore!!.payload, targetStore!!.payload)
+                }
             } else {
                 sourceStore?.payload ?: targetStore?.payload
             }
             val reconciledState = if (stateConflict) {
-                mergeAuthStates(sourceState!!.payload, targetState!!.payload)
+                if (canonicalStorage.shared) {
+                    mergeAuthStates(targetState!!.payload, sourceState!!.payload)
+                } else {
+                    mergeAuthStates(sourceState!!.payload, targetState!!.payload)
+                }
             } else {
                 sourceState?.payload ?: targetState?.payload
             }
@@ -267,7 +276,6 @@ internal object OpenClawAuthProfileStore {
                 timestamp = timestamp,
             )
             if (reconciledStore != null && reconciledState != null) {
-                val canonicalStorage = resolveAuthStorage(rootfsDir)
                 if (canonicalStorage.shared) {
                     retireLegacyJsonStore(rootfsDir, MigrationHooks())
                 } else {
@@ -1116,6 +1124,7 @@ internal object OpenClawAuthProfileStore {
     private fun buildCredentialMutationPayload(snapshot: RawAuthSnapshot): CanonicalPayload {
         val canonical = buildCanonicalPayload(snapshot, null)
         val state = selectStateBase(snapshot)
+        canonical.state.optJSONObject("usageStats")?.let { state.put("usageStats", it) }
         removeLegacyProviderState(state)
         pruneStateToExistingProfiles(state, canonical.store.getJSONObject("profiles"))
         val activeProfileId = activeProfileId(state)
@@ -1144,7 +1153,7 @@ internal object OpenClawAuthProfileStore {
     ): CanonicalPayload {
         val candidates = collectCredentialCandidates(snapshot)
         val allOAuthCandidates = candidates.filter {
-            credentialType(it.credential) == CredentialType.OAUTH
+            credentialType(it.credential) == CredentialType.OAUTH && !hasUnresolvedOAuthReference(it.credential)
         }
         val oauthCandidates = allOAuthCandidates.filter { isUsableOAuth(it.credential) }
         val profileApiKeyCandidates = candidates.filter {
@@ -1182,9 +1191,12 @@ internal object OpenClawAuthProfileStore {
         }
         val activeOAuth = chooseActiveOAuth(snapshot, oauthCandidates, usableOAuthByIdentity)
         if (activeOAuth != null) {
+            check(profiles.optJSONObject(CANONICAL_CODEX_PROFILE_ID)?.let(::hasUnresolvedOAuthReference) != true) {
+                "An unresolved OAuth reference occupies the canonical active profile; original binding retained."
+            }
             profiles.put(CANONICAL_CODEX_PROFILE_ID, canonicalCredential(activeOAuth.credential))
         }
-        preserveNamedOAuthProfiles(
+        val namedOAuthProfileIds = preserveNamedOAuthProfiles(
             profiles = profiles,
             candidatesByIdentity = oauthByIdentity,
             bestByIdentity = bestOAuthByIdentity,
@@ -1210,6 +1222,7 @@ internal object OpenClawAuthProfileStore {
             null -> null
         }
         if (activeProfileId == null) clearOpenAiSelection(state) else selectActiveProfile(state, activeProfileId)
+        remapOpenAiUsageStats(state, candidates, activeOAuth, namedOAuthProfileIds, activeApiKey)
         pruneStateToExistingProfiles(state, profiles)
         return CanonicalPayload(store, state, selectedType, activeProfileId)
     }
@@ -1241,7 +1254,8 @@ internal object OpenClawAuthProfileStore {
             val sourceProfiles = store?.optJSONObject("profiles") ?: continue
             for (profileId in sourceProfiles.keys().asSequence().toList()) {
                 val credential = sourceProfiles.optJSONObject(profileId) ?: continue
-                if (isOpenAiProvider(credential) && credentialType(credential) != null) continue
+                if (isOpenAiProvider(credential) && credentialType(credential) != null &&
+                    !hasUnresolvedOAuthReference(credential)) continue
                 if (!profiles.has(profileId)) profiles.put(profileId, credential.deepCopy())
             }
         }
@@ -1270,7 +1284,8 @@ internal object OpenClawAuthProfileStore {
         bestByIdentity: Map<String, CredentialCandidate>,
         usableIdentities: Set<String>,
         activeOAuth: CredentialCandidate?,
-    ) {
+    ): Map<String, String> {
+        val preservedIds = mutableMapOf<String, String>()
         val activeIdentity = activeOAuth?.let(::oauthIdentity)
         for ((identity, candidate) in bestByIdentity) {
             val namedCandidate = candidatesByIdentity.getValue(identity)
@@ -1286,7 +1301,44 @@ internal object OpenClawAuthProfileStore {
             }
             val profileId = allocateProfileId(profiles, preferredId)
             profiles.put(profileId, canonicalCredential(candidate.credential))
+            preservedIds[identity] = profileId
         }
+        return preservedIds
+    }
+
+    private fun remapOpenAiUsageStats(
+        state: JSONObject,
+        candidates: List<CredentialCandidate>,
+        activeOAuth: CredentialCandidate?,
+        namedOAuthProfileIds: Map<String, String>,
+        activeApiKey: CredentialCandidate?,
+    ) {
+        val usageStats = state.optJSONObject("usageStats") ?: return
+        val activeOAuthIdentity = activeOAuth?.let(::oauthIdentity)
+        for (candidate in candidates) {
+            if (hasUnresolvedOAuthReference(candidate.credential)) continue
+            val original = usageStats.optJSONObject(candidate.profileId) ?: continue
+            when (credentialType(candidate.credential)) {
+                CredentialType.OAUTH -> {
+                    val identity = oauthIdentity(candidate)
+                    copyUsageStatsToProfile(usageStats, original, namedOAuthProfileIds[identity])
+                    if (identity == activeOAuthIdentity) {
+                        copyUsageStatsToProfile(usageStats, original, CANONICAL_CODEX_PROFILE_ID)
+                    }
+                }
+                CredentialType.API_KEY -> if (
+                    activeApiKey != null &&
+                    candidate.credential.optString("key") == activeApiKey.credential.optString("key")
+                ) {
+                    copyUsageStatsToProfile(usageStats, original, CANONICAL_API_KEY_PROFILE_ID)
+                }
+                null -> Unit
+            }
+        }
+    }
+
+    private fun copyUsageStatsToProfile(stats: JSONObject, original: JSONObject, profileId: String?) {
+        if (profileId != null && !stats.has(profileId)) stats.put(profileId, original.deepCopy())
     }
 
     private fun resolveActiveCredentialType(
@@ -1817,15 +1869,23 @@ internal object OpenClawAuthProfileStore {
 
     private fun verifyNoLegacyActiveReferences(store: JSONObject, state: JSONObject) {
         val profiles = store.optJSONObject("profiles") ?: error("OpenClaw auth store has no profiles.")
-        check(profiles.keys().asSequence().none { it.startsWith("$LEGACY_CODEX_OAUTH_PROVIDER:") }) {
+        check(profiles.keys().asSequence().none {
+            it.startsWith("$LEGACY_CODEX_OAUTH_PROVIDER:") &&
+                !hasUnresolvedOAuthReference(profiles.getJSONObject(it))
+        }) {
             "Legacy OpenAI/Codex profile remains active after migration."
         }
-        check(profiles.keys().asSequence().none { it == "openai:default" }) {
+        check(profiles.keys().asSequence().none {
+            it == "openai:default" && !hasUnresolvedOAuthReference(profiles.getJSONObject(it))
+        }) {
             "Ambiguous OpenAI default profile remains after migration."
         }
         check(state.optJSONObject("lastGood")?.has(LEGACY_CODEX_OAUTH_PROVIDER) != true)
         check(state.optJSONObject("order")?.has(LEGACY_CODEX_OAUTH_PROVIDER) != true)
-        check(selectedProfileIds(state).all { profiles.optJSONObject(it) != null })
+        check(selectedProfileIds(state).all {
+            profiles.optJSONObject(it) != null &&
+                !it.startsWith("$LEGACY_CODEX_OAUTH_PROVIDER:") && it != "openai:default"
+        })
     }
 
     private fun verifyCanonicalProfilesInMirror(store: JSONObject, mirror: JSONObject?) {
@@ -1880,6 +1940,13 @@ internal object OpenClawAuthProfileStore {
             }
         }
     }
+
+    // oauthRef identity is authenticated by the historical sidecar's AAD. It cannot be
+    // renamed or regrouped with another account until the full inline credential exists.
+    private fun hasUnresolvedOAuthReference(credential: JSONObject): Boolean =
+        credentialType(credential) == CredentialType.OAUTH && credential.has("oauthRef") &&
+            (credential.optString("access").isBlank() || credential.optString("refresh").isBlank() ||
+                credential.optDouble("expires", Double.NaN).let { !it.isFinite() || it <= 0.0 })
 
     private fun isUsableOAuth(credential: JSONObject): Boolean {
         if (credential.optString("refresh").isNotBlank()) return true

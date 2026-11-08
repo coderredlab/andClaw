@@ -335,6 +335,11 @@ Kurtarma sürerken uygulamayı kapatmayın veya zorla durdurmayın.</string>
     <string name="settings_ollama_host_address">Ana makine adresi</string>
     <string name="settings_ollama_docs_link">Ollama belgelerini aç →</string>
     <string name="settings_openclaw_update_action">OpenClaw’ı güncelle</string>
+    <string name="settings_openclaw_reinstall_action">OpenClaw motorunu yeniden yükle</string>
+    <string name="settings_openclaw_reinstall_confirmation">Yalnızca uygulamayla birlikte gelen OpenClaw motoru yeniden yüklensin mi?\n\nHesaplar, ayarlar, konuşmalar ve çalışma alanı dosyaları korunacaktır. Yükleme sırasında ağ geçidi durdurulacaktır.</string>
+    <string name="openclaw_scoped_recovery_action">Başarısız OpenClaw güncellemesini kurtar</string>
+    <string name="openclaw_scoped_recovery_confirm">Kapsam içinde onar ve yeniden dene</string>
+    <string name="openclaw_scoped_recovery_confirmation">Ağ geçidi durdurulup tek seferlik, sınırlı bir onarımla güncelleme yeniden denensin mi?\n\nYalnızca uygulamanın yönettiği motor temizleme dizinlerindeki sahipsiz sabit bağlantı meta verileri, rootfs ve uygulamaya özel /dev/shm bağlamasında etkin takma adları olmadığı kanıtlandığında onarılabilir. Hesaplar, ayarlar, konuşmalar ve çalışma alanı dosyaları silinmez.\n\nBu kapsam dışına taşınmış eski bağlantıların korunması garanti edilemez. Etkin takma adlar, eksik tarama, eşzamanlı değişiklikler veya belirsiz sahiplik onarımı durdurur. Bu izin yalnızca bu deneme için geçerlidir.</string>
     <string name="settings_openclaw_update_running">OpenClaw güncelleniyor…</string>
     <string name="settings_openclaw_update_available_version">Güncelleme mevcut: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">Yüklü OpenClaw: %1$s</string>

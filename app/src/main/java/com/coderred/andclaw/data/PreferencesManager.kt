@@ -470,6 +470,10 @@ private val OLLAMA_MANUAL_FALLBACK_KEY = booleanPreferencesKey("ollama_manual_fa
             booleanPreferencesKey("gateway_survivor_startup_attempt_active")
         private val KEY_GATEWAY_SURVIVOR_UPDATED_AT = longPreferencesKey("gateway_survivor_updated_at")
         private val KEY_GATEWAY_SURVIVOR_RUNTIME = stringPreferencesKey("gateway_survivor_runtime")
+        private val KEY_GATEWAY_SURVIVOR_REQUIRES_GATEWAY_TREE_PROOF =
+            booleanPreferencesKey("gateway_survivor_requires_gateway_tree_proof")
+        private val KEY_GATEWAY_SURVIVOR_GATEWAY_TREE_RECEIPT =
+            stringPreferencesKey("gateway_survivor_gateway_tree_receipt")
         private val KEY_BUNDLE_UPDATE_FAIL_COUNT_BY_VERSION = stringPreferencesKey("bundle_update_fail_count_by_version")
         private val KEY_BUNDLE_UPDATE_LAST_FAIL_AT = longPreferencesKey("bundle_update_last_fail_at")
         private val KEY_BUNDLE_UPDATE_LAST_FAIL_ELAPSED = longPreferencesKey("bundle_update_last_fail_elapsed")
@@ -3695,20 +3699,35 @@ private val OLLAMA_MANUAL_FALLBACK_KEY = booleanPreferencesKey("ollama_manual_fa
         nowEpochMs: Long = System.currentTimeMillis(),
     ): GatewaySurvivorMetadata? {
         val snapshot = context.dataStore.data.first()
+        val gatewayTreeReceipt = snapshot[KEY_GATEWAY_SURVIVOR_GATEWAY_TREE_RECEIPT]
+        // A surviving reference remains ownership evidence even if its flag is missing or false.
+        val requiresGatewayTreeProof =
+            snapshot[KEY_GATEWAY_SURVIVOR_REQUIRES_GATEWAY_TREE_PROOF] == true ||
+                gatewayTreeReceipt != null
         val rawEndpoint = snapshot[KEY_GATEWAY_SURVIVOR_WS_ENDPOINT]?.trim().orEmpty()
         val endpoint = rawEndpoint.lowercase()
         if (endpoint != "127.0.0.1:18789" && endpoint != "localhost:18789") {
+            check(!requiresGatewayTreeProof) {
+                "Native Gateway survivor metadata has a missing or invalid endpoint"
+            }
             return null
         }
-        val pid = snapshot[KEY_GATEWAY_SURVIVOR_PID]
-            ?.takeIf { it > 0 }
-            ?: return null
+        val pid = snapshot[KEY_GATEWAY_SURVIVOR_PID]?.takeIf { it > 0 }
+            ?: if (requiresGatewayTreeProof) 0 else return null
         val launchedAtEpochMs = snapshot[KEY_GATEWAY_SURVIVOR_LAUNCHED_AT]
-            ?.takeIf { it in 0..nowEpochMs }
-            ?: return null
+        if (launchedAtEpochMs == null || launchedAtEpochMs !in 0..nowEpochMs) {
+            check(!requiresGatewayTreeProof) {
+                "Native Gateway survivor metadata has a missing or invalid launch timestamp"
+            }
+            return null
+        }
         val updatedAtEpochMs = snapshot[KEY_GATEWAY_SURVIVOR_UPDATED_AT]
-            ?.takeIf { it in 0..nowEpochMs }
-            ?: return null
+        if (updatedAtEpochMs == null || updatedAtEpochMs !in 0..nowEpochMs) {
+            check(!requiresGatewayTreeProof) {
+                "Native Gateway survivor metadata has a missing or invalid update timestamp"
+            }
+            return null
+        }
         val startupAttemptActive = snapshot[KEY_GATEWAY_SURVIVOR_STARTUP_ATTEMPT_ACTIVE] ?: false
         val runtime = parseGatewaySurvivorRuntime(snapshot[KEY_GATEWAY_SURVIVOR_RUNTIME])
         return GatewaySurvivorMetadata(
@@ -3718,12 +3737,17 @@ private val OLLAMA_MANUAL_FALLBACK_KEY = booleanPreferencesKey("ollama_manual_fa
             startupAttemptActive = startupAttemptActive,
             updatedAtEpochMs = updatedAtEpochMs,
             runtime = runtime,
+            requiresGatewayTreeProof = requiresGatewayTreeProof,
+            gatewayTreeReceipt = gatewayTreeReceipt,
         )
     }
 
     suspend fun setGatewaySurvivorMetadata(metadata: GatewaySurvivorMetadata) {
         val normalizedEndpoint = metadata.wsEndpoint.trim().lowercase()
         if (normalizedEndpoint != "127.0.0.1:18789" && normalizedEndpoint != "localhost:18789") {
+            check(!metadata.requiresGatewayTreeProof && metadata.gatewayTreeReceipt == null) {
+                "Cannot discard native Gateway ownership metadata for an invalid endpoint"
+            }
             clearGatewaySurvivorMetadata()
             return
         }
@@ -3743,6 +3767,11 @@ private val OLLAMA_MANUAL_FALLBACK_KEY = booleanPreferencesKey("ollama_manual_fa
             metadata.runtime?.let { runtime ->
                 prefs[KEY_GATEWAY_SURVIVOR_RUNTIME] = runtime.storageValue
             } ?: prefs.remove(KEY_GATEWAY_SURVIVOR_RUNTIME)
+            prefs[KEY_GATEWAY_SURVIVOR_REQUIRES_GATEWAY_TREE_PROOF] =
+                metadata.requiresGatewayTreeProof || metadata.gatewayTreeReceipt != null
+            metadata.gatewayTreeReceipt?.let { receipt ->
+                prefs[KEY_GATEWAY_SURVIVOR_GATEWAY_TREE_RECEIPT] = receipt
+            } ?: prefs.remove(KEY_GATEWAY_SURVIVOR_GATEWAY_TREE_RECEIPT)
             if (metadata.updatedAtEpochMs >= 0L) {
                 prefs[KEY_GATEWAY_SURVIVOR_UPDATED_AT] = metadata.updatedAtEpochMs
             } else {
@@ -3759,6 +3788,8 @@ private val OLLAMA_MANUAL_FALLBACK_KEY = booleanPreferencesKey("ollama_manual_fa
             prefs.remove(KEY_GATEWAY_SURVIVOR_STARTUP_ATTEMPT_ACTIVE)
             prefs.remove(KEY_GATEWAY_SURVIVOR_UPDATED_AT)
             prefs.remove(KEY_GATEWAY_SURVIVOR_RUNTIME)
+            prefs.remove(KEY_GATEWAY_SURVIVOR_REQUIRES_GATEWAY_TREE_PROOF)
+            prefs.remove(KEY_GATEWAY_SURVIVOR_GATEWAY_TREE_RECEIPT)
         }
     }
 
@@ -4167,4 +4198,6 @@ data class GatewaySurvivorMetadata(
     val startupAttemptActive: Boolean,
     val updatedAtEpochMs: Long,
     val runtime: ExecutionRuntime? = null,
+    val requiresGatewayTreeProof: Boolean = false,
+    val gatewayTreeReceipt: String? = null,
 )

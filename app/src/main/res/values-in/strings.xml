@@ -335,6 +335,11 @@ Jangan tutup atau paksa hentikan aplikasi selama pemulihan masih berlangsung.</s
     <string name="settings_ollama_host_address">Alamat host</string>
     <string name="settings_ollama_docs_link">Buka dokumentasi Ollama →</string>
     <string name="settings_openclaw_update_action">Perbarui OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">Instal ulang mesin OpenClaw</string>
+    <string name="settings_openclaw_reinstall_confirmation">Instal ulang hanya mesin OpenClaw yang disertakan dalam aplikasi?\n\nAkun, setelan, percakapan, dan file ruang kerja akan dipertahankan. Gateway akan dihentikan selama penginstalan.</string>
+    <string name="openclaw_scoped_recovery_action">Pulihkan pembaruan OpenClaw yang gagal</string>
+    <string name="openclaw_scoped_recovery_confirm">Perbaiki dalam cakupan dan coba lagi</string>
+    <string name="openclaw_scoped_recovery_confirmation">Hentikan gateway dan coba lagi pembaruan dengan perbaikan terbatas satu kali?\n\nHanya metadata hardlink yatim dalam direktori pembersihan mesin yang dikelola aplikasi yang boleh diperbaiki, setelah terbukti tidak memiliki alias aktif di rootfs dan bind /dev/shm privat aplikasi. Akun, setelan, percakapan, dan file ruang kerja tidak dihapus.\n\nPelestarian tautan lama yang dipindahkan ke luar cakupan ini tidak dapat dijamin. Alias aktif, pemindaian tidak lengkap, perubahan bersamaan, atau kepemilikan yang tidak pasti akan menghentikan perbaikan. Izin ini hanya berlaku untuk percobaan ini.</string>
     <string name="settings_openclaw_update_running">Memperbarui OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">Pembaruan tersedia: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">OpenClaw terpasang: %1$s</string>

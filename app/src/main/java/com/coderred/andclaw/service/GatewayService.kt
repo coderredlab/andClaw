@@ -25,6 +25,7 @@ import com.coderred.andclaw.data.GatewayLaunchConfigSnapshot
 import com.coderred.andclaw.data.OpenAiConnectionMode
 import com.coderred.andclaw.data.OpenAiTransitionPreferencesSnapshot
 import com.coderred.andclaw.data.GatewayStatus
+import com.coderred.andclaw.data.GatewayState
 import com.coderred.andclaw.data.PairingRequest
 import com.coderred.andclaw.data.PreferencesManager
 import com.coderred.andclaw.data.SelectedModelConfigEntry
@@ -516,6 +517,7 @@ internal class GatewayActionScheduler<ActionType>(
         claimFinalRequest: () -> GatewayStopRequest,
     ) -> Unit,
     private val onPolicy: (ActionType, ActionType?, String, Int) -> Unit = { _, _, _, _ -> },
+    private val onStopRequested: () -> Unit = {},
 ) {
     private class StopBarrierState(initialRequest: GatewayStopRequest) {
         private var latestRequest = initialRequest
@@ -543,6 +545,27 @@ internal class GatewayActionScheduler<ActionType>(
     private var stopBarrierJob: Job? = null
     private var stopBarrierState: StopBarrierState? = null
 
+    val isQuiescent: Boolean
+        get() = currentActionJob?.isCompleted != false && stopBarrierJob?.isCompleted != false
+
+    suspend fun awaitCurrentActionCompletion() {
+        currentActionJob?.join()
+        stopBarrierJob?.join()
+    }
+
+    suspend fun quiesceForEngineRecovery() {
+        nextActionToken()
+        check(stopBarrierJob?.isCompleted != false) {
+            "A Gateway STOP is still pending. Engine recovery aborted."
+        }
+        val previousAction = currentActionJob
+        previousAction?.cancel(
+            GatewayActionCancellationException(GatewayActionCancellationIntent.STOP),
+        )
+        previousAction?.join()
+        check(isQuiescent) { "Gateway service work could not be quiesced. Engine recovery aborted." }
+    }
+
     fun submitStop(
         actionType: ActionType,
         startId: Int,
@@ -550,6 +573,7 @@ internal class GatewayActionScheduler<ActionType>(
         onFinally: () -> Unit = {},
     ) {
         require(isStopAction(actionType)) { "submitStop requires a STOP action." }
+        onStopRequested()
         val request = GatewayStopRequest(startId = startId, reason = reason)
         val activeStopBarrier = stopBarrierJob?.takeIf { it.isActive }
         val activeStopState = stopBarrierState
@@ -603,9 +627,16 @@ internal class GatewayActionScheduler<ActionType>(
         actionType: ActionType,
         startId: Int,
         onFinally: () -> Unit = {},
+        shouldExecute: () -> Boolean = { true },
+        onRejected: () -> Unit = {},
         block: suspend (Long, Int) -> Unit,
     ) {
         require(!isStopAction(actionType)) { "STOP actions must use submitStop." }
+        if (!shouldExecute()) {
+            onRejected()
+            onFinally()
+            return
+        }
         val activeStopBarrier = stopBarrierJob?.takeIf { it.isActive }
         val previousAction = currentActionJob
         val previousActionType = currentActionType
@@ -623,6 +654,10 @@ internal class GatewayActionScheduler<ActionType>(
                         onPolicy(actionType, previousActionType, "cancel_and_join_previous", startId)
                     }
                     previousAction?.cancelAndJoin()
+                }
+                if (!shouldExecute()) {
+                    onRejected()
+                    return@launch
                 }
                 val actionToken = nextActionToken()
                 block(actionToken, startId)
@@ -661,8 +696,9 @@ class GatewayService : Service() {
         const val NOTIFICATION_ID = 1
         const val PAIRING_NOTIFICATION_ID = 2
         private const val START_WAKE_LOCK_TIMEOUT_MS = GATEWAY_STARTUP_MAX_TIMEOUT_MS
-        // Bundle update policy 기본 최대치(20분) + startup 두 단계(최대 10분) + 여유(1분)
-        private const val START_WAKE_LOCK_TIMEOUT_BACKGROUND_MS = 31L * 60L * 1000L
+        // Bundle update policy 기본 최대치(20분) + startup 두 단계(최대 20분) + 여유(1분)
+        private const val START_WAKE_LOCK_TIMEOUT_BACKGROUND_MS =
+            20L * 60L * 1000L + GATEWAY_STARTUP_MAX_TIMEOUT_MS + 60L * 1000L
         private const val START_TERMINAL_WAIT_TIMEOUT_MS = GATEWAY_STARTUP_MAX_TIMEOUT_MS
         private const val RESTART_WAKE_LOCK_TIMEOUT_MS = GATEWAY_STARTUP_MAX_TIMEOUT_MS
         private const val PROOT_START_TERMINAL_WAIT_TIMEOUT_MS = 6L * 60L * 60L * 1000L
@@ -686,6 +722,7 @@ class GatewayService : Service() {
         private const val EXTRA_TRIGGER_SOURCE = "trigger_source"
         private const val EXTRA_WAKE_LOCK_TIMEOUT_MS = "wake_lock_timeout_ms"
         private const val EXTRA_OPENAI_CONNECTION_MODE = "openai_connection_mode"
+        internal const val EXTRA_EXPECTED_STOP_REQUEST_GENERATION = "expected_stop_request_generation"
         const val EXTRA_VALIDATE_REQUIRE_PATCHED_NODE_OPTIONS = "require_patched_node_options"
         private const val UNKNOWN_TRIGGER_SOURCE = "unknown"
         private const val STICKY_RECOVERY_TRIGGER_SOURCE = "system:sticky_recovery"
@@ -719,8 +756,28 @@ class GatewayService : Service() {
                 timeoutMs = resolveGatewayRestartTimeoutMs(targetRuntime),
             )
 
+        @Volatile
         private var _instance: GatewayService? = null
         private var retainedProcessManager: ProcessManager? = null
+        private val retiringInstances = mutableSetOf<GatewayService>()
+
+        internal fun hasRetiringServiceActions(): Boolean =
+            synchronized(retiringInstances) { retiringInstances.isNotEmpty() }
+
+        internal suspend fun quiesceForScopedEngineRecovery(processManager: ProcessManager) {
+            val service = _instance
+            check(synchronized(retiringInstances) { retiringInstances.isEmpty() }) {
+                "Gateway service destruction is still pending. Engine recovery aborted."
+            }
+            if (service == null) return
+            withContext(Dispatchers.Main.immediate) {
+                check(_instance === service && service.pm === processManager) {
+                    "Gateway service ownership is unknown. Engine recovery aborted."
+                }
+                service.actionScheduler.quiesceForEngineRecovery()
+                check(_instance === service) { "Gateway service ownership changed. Engine recovery aborted." }
+            }
+        }
 
         internal fun shouldHoldChargingWakeLock(batteryStatus: Int): Boolean {
             return batteryStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
@@ -908,16 +965,115 @@ class GatewayService : Service() {
             return endpoint == DEFAULT_GATEWAY_WS_ENDPOINT || endpoint == "localhost:18789"
         }
 
+        internal fun gatewaySurvivorMetadataForStart(
+            metadata: GatewaySurvivorMetadata?,
+            fromWatchdog: Boolean,
+            userInitiated: Boolean,
+        ): GatewaySurvivorMetadata? =
+            metadata?.takeIf { it.requiresGatewayTreeProof || fromWatchdog || !userInitiated }
+
+        internal fun gatewaySurvivorProcessRuntime(
+            requiresGatewayTreeProof: Boolean,
+            startupAttemptActive: Boolean,
+            runningRuntime: ExecutionRuntime?,
+            startingRuntime: ExecutionRuntime?,
+        ): ExecutionRuntime? =
+            if (requiresGatewayTreeProof || !startupAttemptActive) {
+                runningRuntime ?: startingRuntime
+            } else {
+                startingRuntime ?: runningRuntime
+            }
+
+        internal fun gatewaySurvivorReceiptWasReleased(
+            metadata: GatewaySurvivorMetadata?,
+            lastReleasedGatewayTreeReceipt: String?,
+        ): Boolean = metadata?.gatewayTreeReceipt != null &&
+            metadata.gatewayTreeReceipt == lastReleasedGatewayTreeReceipt
+
+        internal fun gatewaySurvivorMetadataOwnerMatches(expected: GatewayState, current: GatewayState): Boolean =
+            expected.pid == current.pid &&
+                expected.requiresGatewayTreeProof == current.requiresGatewayTreeProof &&
+                expected.gatewayTreeReceipt == current.gatewayTreeReceipt &&
+                expected.startupAttemptGeneration == current.startupAttemptGeneration &&
+                expected.status == current.status
+
+        internal fun shouldClearGatewaySurvivorAfterNativeExit(
+            previouslyRequiredGatewayTreeProof: Boolean,
+            state: GatewayState,
+            runningRuntime: ExecutionRuntime?,
+            metadata: GatewaySurvivorMetadata? = null,
+            lastReleasedGatewayTreeReceipt: String? = null,
+        ): Boolean = !state.requiresGatewayTreeProof &&
+            (gatewaySurvivorReceiptWasReleased(metadata, lastReleasedGatewayTreeReceipt) ||
+                (previouslyRequiredGatewayTreeProof && state.pid == null && runningRuntime == null))
+
+        internal inline fun buildGatewaySurvivorMetadata(
+            state: GatewayState,
+            startupAttemptActive: Boolean,
+            runtime: ExecutionRuntime?,
+            launchedAtEpochMs: Long?,
+            previous: GatewaySurvivorMetadata?,
+            updatedAtEpochMs: () -> Long,
+        ): GatewaySurvivorMetadata? {
+            // A fresh Java ProcessManager has no ownership state until it consumes this evidence.
+            if (!state.requiresGatewayTreeProof && state.gatewayTreeReceipt == null &&
+                previous?.let { it.requiresGatewayTreeProof || it.gatewayTreeReceipt != null } == true
+            ) {
+                return previous
+            }
+            val requiresProof = state.requiresGatewayTreeProof || state.gatewayTreeReceipt != null
+            val pid = state.pid?.takeIf { it > 0 } ?: if (requiresProof) previous?.pid ?: 0 else return null
+            val actualRuntime = runtime ?: previous?.runtime?.takeIf { requiresProof }
+            if (!requiresProof && actualRuntime == null) return null
+            val actualLaunchTime = launchedAtEpochMs
+                ?: previous?.launchedAtEpochMs?.takeIf { requiresProof }
+                ?: return null
+            val endpoint = previous?.wsEndpoint?.takeIf { requiresProof } ?: DEFAULT_GATEWAY_WS_ENDPOINT
+            if (
+                previous != null &&
+                previous.pid == pid &&
+                previous.launchedAtEpochMs == actualLaunchTime &&
+                previous.wsEndpoint == endpoint &&
+                previous.startupAttemptActive == startupAttemptActive &&
+                previous.runtime == actualRuntime &&
+                previous.requiresGatewayTreeProof == requiresProof &&
+                previous.gatewayTreeReceipt == state.gatewayTreeReceipt
+            ) {
+                return previous
+            }
+            return GatewaySurvivorMetadata(
+                pid = pid,
+                launchedAtEpochMs = actualLaunchTime,
+                wsEndpoint = endpoint,
+                startupAttemptActive = startupAttemptActive,
+                updatedAtEpochMs = updatedAtEpochMs(),
+                runtime = actualRuntime,
+                requiresGatewayTreeProof = requiresProof,
+                gatewayTreeReceipt = state.gatewayTreeReceipt,
+            )
+        }
+
         internal fun shouldPersistGatewaySurvivorMetadata(
             status: GatewayStatus,
             pid: Int?,
             hasActiveStartupAttempt: Boolean,
+            requiresGatewayTreeProof: Boolean = false,
         ): Boolean {
+            if (requiresGatewayTreeProof) return true
             if (pid == null || pid <= 0) return false
             return status == GatewayStatus.RUNNING ||
                 status == GatewayStatus.ERROR ||
                 (status == GatewayStatus.STARTING && hasActiveStartupAttempt)
         }
+
+        internal fun canClearGatewaySurvivorMetadata(
+            requiresGatewayTreeProof: Boolean,
+            metadata: GatewaySurvivorMetadata?,
+            terminationConfirmed: Boolean,
+            lastReleasedGatewayTreeReceipt: String? = null,
+        ): Boolean = !requiresGatewayTreeProof &&
+            (terminationConfirmed || (metadata?.requiresGatewayTreeProof != true && metadata?.gatewayTreeReceipt == null) ||
+                gatewaySurvivorReceiptWasReleased(metadata, lastReleasedGatewayTreeReceipt))
 
         internal fun shouldClearGatewaySurvivorMetadata(
             status: GatewayStatus,
@@ -925,8 +1081,10 @@ class GatewayService : Service() {
             hasActiveStartupAttempt: Boolean,
             hasOwnedProcessRuntime: Boolean,
             hasObservedLifecycleState: Boolean,
+            requiresGatewayTreeProof: Boolean = false,
         ): Boolean {
             if (!hasObservedLifecycleState) return false
+            if (requiresGatewayTreeProof) return false
             if (pid != null || hasActiveStartupAttempt || hasOwnedProcessRuntime) return false
             return status == GatewayStatus.STOPPED || status == GatewayStatus.ERROR
         }
@@ -973,12 +1131,15 @@ class GatewayService : Service() {
             fromWatchdog: Boolean = false,
             userInitiated: Boolean = true,
             source: String = UNKNOWN_TRIGGER_SOURCE,
+            expectedStopRequestGeneration: Long? = null,
         ) {
+            if (processManager?.isServiceStartupAllowed(expectedStopRequestGeneration) == false) return
             val intent = Intent(context, GatewayService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_FROM_WATCHDOG, fromWatchdog)
                 putExtra(EXTRA_USER_INITIATED, userInitiated)
                 putExtra(EXTRA_TRIGGER_SOURCE, normalizeTriggerSource(source))
+                expectedStopRequestGeneration?.let { putExtra(EXTRA_EXPECTED_STOP_REQUEST_GENERATION, it) }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -1068,6 +1229,8 @@ class GatewayService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val inAppReviewCounterMutex = Mutex()
     private val actionSequence = AtomicLong(0L)
+    @Volatile
+    private var actionExpectedStopRequestGeneration: Long? = null
     private val actionScheduler = GatewayActionScheduler<GatewayActionType>(
         scope = serviceScope,
         nextActionToken = actionSequence::incrementAndGet,
@@ -1082,14 +1245,12 @@ class GatewayService : Service() {
                 "[andClaw][Diag] action=${actionType.name} previous=${previousActionType?.name ?: "UNKNOWN"} policy=$policy startId=$startId",
             )
         },
+        onStopRequested = { pm.registerServiceStopRequest() },
     )
     private val desiredRunningMutex = Mutex()
     @Volatile
     private var watchdogManaged = false
-    private var lastPersistedSurvivorPid: Int? = null
-    private var lastPersistedSurvivorStartupAttemptActive: Boolean? = null
-    private var lastPersistedSurvivorRuntime: ExecutionRuntime? = null
-    private var lastPersistedSurvivorStartedAtEpochMs: Long? = null
+    private var lastPersistedSurvivorMetadata: GatewaySurvivorMetadata? = null
     private val wakeLockGuard = Any()
     private var activeWakeLock: PowerManager.WakeLock? = null
     private val whatsappLoginWakeLockGuard = Any()
@@ -1123,56 +1284,66 @@ class GatewayService : Service() {
             var lastNotificationText: String? = null
             var lastGatewayStatus: GatewayStatus? = null
             var reviewRunTracker = InAppReviewRunTracker()
+            var hasObservedGatewayTreeProof = false
             pm.gatewayState.collect { state ->
                 val status = state.status
                 val hasActiveStartupAttempt = pm.hasActiveStartupAttempt()
-                val processRuntime = if (hasActiveStartupAttempt) {
-                    pm.startingExecutionRuntime ?: pm.runningExecutionRuntime
-                } else {
-                    pm.runningExecutionRuntime ?: pm.startingExecutionRuntime
-                }
+                val runningRuntime = pm.runningExecutionRuntime
+                val processRuntime = gatewaySurvivorProcessRuntime(
+                    requiresGatewayTreeProof = state.requiresGatewayTreeProof,
+                    startupAttemptActive = hasActiveStartupAttempt,
+                    runningRuntime = runningRuntime,
+                    startingRuntime = pm.startingExecutionRuntime,
+                )
                 val processStartedAtEpochMs = pm.processStartedAtEpochMs
-                if (
-                    shouldPersistGatewaySurvivorMetadata(status, state.pid, hasActiveStartupAttempt) &&
-                    processRuntime != null &&
-                    processStartedAtEpochMs != null
-                ) {
-                    val startupAttemptActive = survivorMetadataStartupAttemptActive(
-                        status,
-                        hasActiveStartupAttempt,
-                    )
-                    if (
-                        lastPersistedSurvivorPid != state.pid ||
-                        lastPersistedSurvivorStartupAttemptActive != startupAttemptActive ||
-                        lastPersistedSurvivorRuntime != processRuntime ||
-                        lastPersistedSurvivorStartedAtEpochMs != processStartedAtEpochMs
-                    ) {
-                        updateGatewaySurvivorMetadata(
-                            startupAttemptActive = startupAttemptActive,
-                            pidOverride = state.pid,
-                            launchedAtEpochMsOverride = processStartedAtEpochMs,
-                        )
-                        lastPersistedSurvivorPid = state.pid
-                        lastPersistedSurvivorStartupAttemptActive = startupAttemptActive
-                        lastPersistedSurvivorRuntime = processRuntime
-                        lastPersistedSurvivorStartedAtEpochMs = processStartedAtEpochMs
-                    }
+                val releasedReceipt = pm.lastReleasedGatewayTreeReceipt
+                val releasedMetadata = if (!state.requiresGatewayTreeProof && releasedReceipt != null) {
+                    lastPersistedSurvivorMetadata ?: prefs.getGatewaySurvivorMetadata()
                 } else {
+                    null
+                }
+                if (
+                    shouldClearGatewaySurvivorAfterNativeExit(
+                        previouslyRequiredGatewayTreeProof = hasObservedGatewayTreeProof,
+                        state = state,
+                        runningRuntime = runningRuntime,
+                        metadata = releasedMetadata,
+                        lastReleasedGatewayTreeReceipt = releasedReceipt,
+                    ) &&
+                    clearGatewaySurvivorMetadataUnlessProofRequired(terminationConfirmed = true)
+                ) {
+                    // PM consumed the old tree and receipt, even if replacement preparation is active.
+                    hasObservedGatewayTreeProof = false
+                }
+                if (state.requiresGatewayTreeProof) hasObservedGatewayTreeProof = true
+                if (
+                    shouldPersistGatewaySurvivorMetadata(
+                        status, state.pid, hasActiveStartupAttempt, state.requiresGatewayTreeProof,
+                    )
+                ) {
+                    updateGatewaySurvivorMetadata(
+                        startupAttemptActive = survivorMetadataStartupAttemptActive(status, hasActiveStartupAttempt),
+                        stateOverride = state,
+                        runtimeOverride = processRuntime,
+                        launchedAtEpochMsOverride = processStartedAtEpochMs,
+                    )
+                } else if (
+                    shouldClearGatewaySurvivorMetadata(
+                        status = status,
+                        pid = state.pid,
+                        hasActiveStartupAttempt = hasActiveStartupAttempt,
+                        hasOwnedProcessRuntime = processRuntime != null,
+                        hasObservedLifecycleState = lastGatewayStatus != null,
+                        requiresGatewayTreeProof = state.requiresGatewayTreeProof,
+                    )
+                ) {
                     if (
-                        shouldClearGatewaySurvivorMetadata(
-                            status = status,
-                            pid = state.pid,
-                            hasActiveStartupAttempt = hasActiveStartupAttempt,
-                            hasOwnedProcessRuntime = processRuntime != null,
-                            hasObservedLifecycleState = lastGatewayStatus != null,
+                        clearGatewaySurvivorMetadataUnlessProofRequired(
+                            terminationConfirmed = hasObservedGatewayTreeProof,
                         )
                     ) {
-                        prefs.clearGatewaySurvivorMetadata()
+                        hasObservedGatewayTreeProof = false
                     }
-                    lastPersistedSurvivorPid = null
-                    lastPersistedSurvivorStartupAttemptActive = null
-                    lastPersistedSurvivorRuntime = null
-                    lastPersistedSurvivorStartedAtEpochMs = null
                 }
                 if (lastGatewayStatus == GatewayStatus.RUNNING && status == GatewayStatus.ERROR) {
                     val desiredRunning = prefs.gatewayWasRunning.first()
@@ -1301,7 +1472,7 @@ class GatewayService : Service() {
                 )
                 if (!shouldRecover) {
                     cancelGatewayWatchdog()
-                    prefs.clearGatewaySurvivorMetadata()
+                    clearGatewaySurvivorMetadataUnlessProofRequired()
                     stopServiceForeground(actionStartId)
                     return@runAction
                 }
@@ -1373,7 +1544,17 @@ class GatewayService : Service() {
                     )
                     return START_STICKY
                 }
-                runAction(GatewayActionType.START, startId) { actionToken, actionStartId ->
+                val expectedStopRequestGeneration =
+                    if (intent.hasExtra(EXTRA_EXPECTED_STOP_REQUEST_GENERATION)) {
+                        intent.getLongExtra(EXTRA_EXPECTED_STOP_REQUEST_GENERATION, 0L)
+                    } else {
+                        null
+                    }
+                runAction(
+                    GatewayActionType.START,
+                    startId,
+                    expectedStopRequestGeneration = expectedStopRequestGeneration,
+                ) { actionToken, actionStartId ->
                     handleStart(
                         fromWatchdog = fromWatchdog,
                         userInitiated = userInitiated,
@@ -1485,8 +1666,14 @@ class GatewayService : Service() {
         stopChargingWakeLockController()
         releaseActiveWakeLock()
         releaseWhatsAppLoginWakeLock()
+        if (!actionScheduler.isQuiescent) {
+            synchronized(retiringInstances) { retiringInstances += this }
+            checkNotNull(serviceScope.coroutineContext[Job]).invokeOnCompletion {
+                synchronized(retiringInstances) { retiringInstances -= this }
+            }
+        }
         serviceScope.cancel()
-        _instance = null
+        if (_instance === this) _instance = null
         super.onDestroy()
     }
 
@@ -1754,12 +1941,13 @@ class GatewayService : Service() {
                 }
 
                 override suspend fun stopGateway() {
+                    val survivorMetadata = prefs.getGatewaySurvivorMetadata()
                     stopGatewayForOpenAiTransition(
                         desiredStateSnapshot = desiredStateBeforeTransition,
                         setTemporaryDesiredStopped = {
                             forceDesiredStopped(clearSurvivorMetadata = false)
                         },
-                        stopGateway = pm::stop,
+                        stopGateway = { pm.stop(survivorMetadata = survivorMetadata) },
                         confirmStoppedState = ::clearSurvivorMetadataAfterConfirmedStop,
                         restoreDesiredState = ::restoreTransitionDesiredState,
                     )
@@ -2041,12 +2229,50 @@ class GatewayService : Service() {
             launchConfig.memorySearchEnabled,
             launchConfig.memorySearchProvider,
             launchConfig.memorySearchApiKey,
-            survivorMetadata = null,
+            survivorMetadata = prefs.getGatewaySurvivorMetadata()?.takeIf { it.requiresGatewayTreeProof },
             probePhase = pm.gatewayProbePhase(isRestart = isRestart),
             openAiConnectionMode = launchConfig.openAiConnectionMode,
             runtimeOverride = runtimeOverride,
         )
     }
+
+    internal suspend fun stopGatewayProcess(): ProcessStopResult =
+        pm.stop(survivorMetadata = prefs.getGatewaySurvivorMetadata())
+
+    internal suspend fun restartGatewayProcess(
+        launchConfig: GatewayLaunchConfigSnapshot,
+        runtime: ExecutionRuntime,
+    ): Boolean = pm.restart(
+        launchConfig.apiProvider,
+        launchConfig.apiKey,
+        launchConfig.selectedModel,
+        launchConfig.selectedModelEntries.map { entry ->
+            ProcessManager.ModelSelectionEntry(
+                id = entry.id,
+                supportsReasoning = entry.supportsReasoning,
+                supportsImages = entry.supportsImages,
+                contextLength = entry.contextLength,
+                maxOutputTokens = entry.maxOutputTokens,
+            )
+        },
+        launchConfig.primaryModelId,
+        launchConfig.openAiCompatibleBaseUrl,
+        launchConfig.ollamaBaseUrl,
+        launchConfig.channelConfig,
+        launchConfig.modelReasoning,
+        launchConfig.modelImages,
+        launchConfig.modelContext,
+        launchConfig.modelMaxOutput,
+        launchConfig.braveSearchApiKey,
+        launchConfig.hasExplicitMemorySearchPrefs,
+        launchConfig.memorySearchEnabled,
+        launchConfig.memorySearchProvider,
+        launchConfig.memorySearchApiKey,
+        survivorMetadata = prefs.getGatewaySurvivorMetadata(),
+        probePhase = pm.gatewayProbePhase(isRestart = true),
+        openAiConnectionMode = launchConfig.openAiConnectionMode,
+        runtimeOverride = runtime,
+    )
 
     private suspend fun handleStart(
         fromWatchdog: Boolean,
@@ -2071,6 +2297,13 @@ class GatewayService : Service() {
                 return
             }
         }
+        // 중복 START는 stopped-writer 정비 전에 실행 중인 Gateway에 재합류한다.
+        if (pm.isRunning) {
+            if (!setDesiredRunningAndWatchdog(shouldRun = true, actionToken = actionToken)) return
+            handleAttach(actionToken = actionToken, startId = startId)
+            return
+        }
+
 
         if (!isActionCurrent(actionToken)) return
         val app = application as AndClawApp
@@ -2220,11 +2453,11 @@ class GatewayService : Service() {
                 launchConfig.memorySearchEnabled,
                 launchConfig.memorySearchProvider,
                 launchConfig.memorySearchApiKey,
-                survivorMetadata = if (fromWatchdog || !userInitiated) {
-                    prefs.getGatewaySurvivorMetadata()
-                } else {
-                    null
-                },
+                survivorMetadata = gatewaySurvivorMetadataForStart(
+                    metadata = prefs.getGatewaySurvivorMetadata(),
+                    fromWatchdog = fromWatchdog,
+                    userInitiated = userInitiated,
+                ),
                 probePhase = pm.gatewayProbePhase(isRestart = false),
                 openAiConnectionMode = launchConfig.openAiConnectionMode,
                 runtimeOverride = runtime,
@@ -2313,36 +2546,7 @@ class GatewayService : Service() {
                 stopForMissingModelSelection(startId)
                 return@withTimedWakeLock
             }
-            val restartStarted = pm.restart(
-                launchConfig.apiProvider,
-                launchConfig.apiKey,
-                launchConfig.selectedModel,
-                launchConfig.selectedModelEntries.map { entry ->
-                    ProcessManager.ModelSelectionEntry(
-                        id = entry.id,
-                        supportsReasoning = entry.supportsReasoning,
-                        supportsImages = entry.supportsImages,
-                        contextLength = entry.contextLength,
-                        maxOutputTokens = entry.maxOutputTokens,
-                    )
-                },
-                launchConfig.primaryModelId,
-                launchConfig.openAiCompatibleBaseUrl,
-                launchConfig.ollamaBaseUrl,
-                launchConfig.channelConfig,
-                launchConfig.modelReasoning,
-                launchConfig.modelImages,
-                launchConfig.modelContext,
-                launchConfig.modelMaxOutput,
-                launchConfig.braveSearchApiKey,
-                launchConfig.hasExplicitMemorySearchPrefs,
-                launchConfig.memorySearchEnabled,
-                launchConfig.memorySearchProvider,
-                launchConfig.memorySearchApiKey,
-                probePhase = pm.gatewayProbePhase(isRestart = true),
-                openAiConnectionMode = launchConfig.openAiConnectionMode,
-                runtimeOverride = restartAttempt.runtime,
-            )
+            val restartStarted = restartGatewayProcess(launchConfig, restartAttempt.runtime)
             if (!restartStarted) {
                 pm.appendGatewayDiagnosticLog(
                     buildStartupFailureDiagnosticLine(
@@ -2356,6 +2560,8 @@ class GatewayService : Service() {
                 markDesiredRunningAndScheduleWatchdog(actionToken)
                 return@withTimedWakeLock
             }
+            // restart() confirms old ownership cleanup before scheduling the replacement.
+            clearSurvivorMetadataAfterConfirmedStop()
             val finalStatus = awaitGatewayStartupTerminalState(restartAttempt.runtime, restartAttempt.timeoutMs)
             if (!isActionCurrent(actionToken)) return@withTimedWakeLock
             handleStartupOutcome(finalStatus, actionToken)
@@ -2371,8 +2577,11 @@ class GatewayService : Service() {
         // STOP 요청은 최신 토큰 여부와 무관하게 항상 desired-running=false를 강제 반영한다.
         // 생존 metadata는 실제 종료가 확인되기 전까지 process ownership 증거로 보존한다.
         forceDesiredStopped(clearSurvivorMetadata = false)
-        val stopResult = pm.stop()
-        if (!stopResult.terminationConfirmed) return
+        val stopResult = pm.stopAfterServiceStopRequest(prefs.getGatewaySurvivorMetadata())
+        if (!stopResult.terminationConfirmed) {
+            updateGatewaySurvivorMetadata(startupAttemptActive = false)
+            return
+        }
         clearSurvivorMetadataAfterConfirmedStop()
         withContext(Dispatchers.Main) {
             // 이 시점부터 현재 barrier는 추가 STOP을 받지 않는다. 이후 요청은 새 barrier가 소유한다.
@@ -2403,7 +2612,7 @@ class GatewayService : Service() {
         }
     }
 
-    private suspend fun handleStartupOutcome(finalStatus: GatewayStatus?, actionToken: Long) {
+    internal suspend fun handleStartupOutcome(finalStatus: GatewayStatus?, actionToken: Long) {
         if (!isActionCurrent(actionToken)) return
 
         if (finalStatus == GatewayStatus.RUNNING) {
@@ -2430,16 +2639,17 @@ class GatewayService : Service() {
 
         if (finalStatus == null) {
             // STARTING 상태 고착 방지
-            if (!pm.stop().terminationConfirmed) {
+            if (!stopGatewayProcess().terminationConfirmed) {
                 updateGatewaySurvivorMetadata(startupAttemptActive = false)
                 markDesiredRunningAndScheduleWatchdog(actionToken)
                 return
             }
-        }
-        if (pm.gatewayState.value.pid == null) {
-            prefs.clearGatewaySurvivorMetadata()
+            clearSurvivorMetadataAfterConfirmedStop()
         } else {
             updateGatewaySurvivorMetadata(startupAttemptActive = false)
+            if (pm.gatewayState.value.pid == null) {
+                clearGatewaySurvivorMetadataUnlessProofRequired()
+            }
         }
         // START/RESTART 실패는 사용자 의도를 꺾지 않는다.
         // transient failure 후에도 watchdog/boot/update 경로가 복구를 계속 시도해야 한다.
@@ -2454,16 +2664,39 @@ class GatewayService : Service() {
         desiredRunningMutex.withLock {
             prefs.setGatewayWasRunning(false)
             if (clearSurvivorMetadata) {
-                prefs.clearGatewaySurvivorMetadata()
+                clearGatewaySurvivorMetadataUnlessProofRequiredLocked()
             }
             cancelGatewayWatchdog()
         }
     }
 
-    private suspend fun clearSurvivorMetadataAfterConfirmedStop() {
-        desiredRunningMutex.withLock {
-            prefs.clearGatewaySurvivorMetadata()
+    internal suspend fun clearSurvivorMetadataAfterConfirmedStop() {
+        clearGatewaySurvivorMetadataUnlessProofRequired(terminationConfirmed = true)
+    }
+
+    private suspend fun clearGatewaySurvivorMetadataUnlessProofRequired(
+        terminationConfirmed: Boolean = false,
+    ): Boolean = desiredRunningMutex.withLock {
+        clearGatewaySurvivorMetadataUnlessProofRequiredLocked(terminationConfirmed)
+    }
+
+    private suspend fun clearGatewaySurvivorMetadataUnlessProofRequiredLocked(
+        terminationConfirmed: Boolean = false,
+    ): Boolean {
+        val metadata = if (terminationConfirmed) null else prefs.getGatewaySurvivorMetadata()
+        if (
+            !canClearGatewaySurvivorMetadata(
+                requiresGatewayTreeProof = pm.gatewayState.value.requiresGatewayTreeProof,
+                metadata = metadata,
+                terminationConfirmed = terminationConfirmed,
+                lastReleasedGatewayTreeReceipt = pm.lastReleasedGatewayTreeReceipt,
+            )
+        ) {
+            return false
         }
+        prefs.clearGatewaySurvivorMetadata()
+        lastPersistedSurvivorMetadata = null
+        return true
     }
 
     private suspend fun captureTransitionDesiredState(): GatewayTransitionDesiredStateSnapshot =
@@ -2492,39 +2725,36 @@ class GatewayService : Service() {
         }
     }
 
-    private suspend fun updateGatewaySurvivorMetadata(
+    internal suspend fun updateGatewaySurvivorMetadata(
         startupAttemptActive: Boolean,
-        pidOverride: Int? = null,
+        stateOverride: GatewayState = pm.gatewayState.value,
+        runtimeOverride: ExecutionRuntime? = null,
         launchedAtEpochMsOverride: Long? = null,
-    ) {
-        val pid = pidOverride ?: pm.gatewayState.value.pid ?: return
-        val now = System.currentTimeMillis()
-        val runtime = if (startupAttemptActive) {
-            pm.startingExecutionRuntime ?: pm.runningExecutionRuntime
-        } else {
-            pm.runningExecutionRuntime ?: pm.startingExecutionRuntime
-        } ?: run {
-            pm.appendGatewayDiagnosticLog(
-                "[andClaw][Diag] survivor_metadata_skipped cause=missing_process_runtime pid=$pid",
-            )
-            return
+    ) = desiredRunningMutex.withLock {
+        if (!gatewaySurvivorMetadataOwnerMatches(stateOverride, pm.gatewayState.value)) return@withLock
+        val previous = lastPersistedSurvivorMetadata ?: run {
+            val persisted = prefs.getGatewaySurvivorMetadata()
+            if (!gatewaySurvivorMetadataOwnerMatches(stateOverride, pm.gatewayState.value)) return@withLock
+            persisted
         }
-        val launchedAtEpochMs = launchedAtEpochMsOverride ?: pm.processStartedAtEpochMs ?: run {
-            pm.appendGatewayDiagnosticLog(
-                "[andClaw][Diag] survivor_metadata_skipped cause=missing_process_start_time pid=$pid",
-            )
-            return
-        }
-        prefs.setGatewaySurvivorMetadata(
-            GatewaySurvivorMetadata(
-                pid = pid,
-                launchedAtEpochMs = launchedAtEpochMs,
-                wsEndpoint = DEFAULT_GATEWAY_WS_ENDPOINT,
-                startupAttemptActive = startupAttemptActive,
-                updatedAtEpochMs = now,
-                runtime = runtime,
-            ),
+        val runtime = runtimeOverride ?: gatewaySurvivorProcessRuntime(
+            requiresGatewayTreeProof = stateOverride.requiresGatewayTreeProof,
+            startupAttemptActive = startupAttemptActive,
+            runningRuntime = pm.runningExecutionRuntime,
+            startingRuntime = pm.startingExecutionRuntime,
         )
+        val metadata = buildGatewaySurvivorMetadata(
+            state = stateOverride,
+            startupAttemptActive = startupAttemptActive,
+            runtime = runtime,
+            launchedAtEpochMs = launchedAtEpochMsOverride ?: pm.processStartedAtEpochMs,
+            previous = previous,
+            updatedAtEpochMs = System::currentTimeMillis,
+        ) ?: return@withLock
+        if (metadata !== previous) {
+            prefs.setGatewaySurvivorMetadata(metadata)
+        }
+        lastPersistedSurvivorMetadata = metadata
     }
 
     private suspend fun setDesiredRunningAndWatchdog(
@@ -2639,20 +2869,45 @@ class GatewayService : Service() {
         actionType: GatewayActionType,
         startId: Int,
         onFinally: () -> Unit = {},
+        expectedStopRequestGeneration: Long? = null,
         block: suspend (Long, Int) -> Unit,
     ) {
         actionScheduler.submit(
             actionType = actionType,
             startId = startId,
             onFinally = onFinally,
+            shouldExecute = { pm.isServiceStartupAllowed(expectedStopRequestGeneration) },
+            onRejected = { stopRejectedStartupIfIdle(startId) },
         ) { actionToken, actionStartId ->
+            actionExpectedStopRequestGeneration = expectedStopRequestGeneration
             withContext(Dispatchers.IO) {
+                if (!pm.isServiceStartupAllowed(expectedStopRequestGeneration)) {
+                    stopRejectedStartupIfIdle(actionStartId)
+                    return@withContext
+                }
                 block(actionToken, actionStartId)
             }
         }
     }
 
-    private fun isActionCurrent(actionToken: Long): Boolean = actionSequence.get() == actionToken
+    private fun isActionCurrent(actionToken: Long): Boolean =
+        actionSequence.get() == actionToken && pm.isServiceStartupAllowed(actionExpectedStopRequestGeneration)
+
+    private fun stopRejectedStartupIfIdle(startId: Int) {
+        serviceScope.launch {
+            actionScheduler.awaitCurrentActionCompletion()
+            val state = pm.gatewayState.value
+            if (
+                pm.isServiceStartupAllowed() &&
+                actionScheduler.isQuiescent &&
+                state.status != GatewayStatus.RUNNING &&
+                state.status != GatewayStatus.STARTING &&
+                !state.requiresGatewayTreeProof
+            ) {
+                stopServiceForeground(startId)
+            }
+        }
+    }
 
     private fun resolveStartWakeLockTimeoutMs(
         fromWatchdog: Boolean,

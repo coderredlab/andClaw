@@ -16,7 +16,7 @@
 # 이 스크립트 실행 후 생성되는 파일:
 #   install_time_assets/src/main/assets/
 #     rootfs.tar.gz.bin                     (~30MB)   Ubuntu 24.04 arm64 base
-#     node-arm64.tar.gz.bin                 (~25MB)   Node.js 24 arm64 linux
+#     node-arm64.tar.gz.bin                 (~55MB)   Node.js 26 LTS arm64 linux
 #     system-tools-arm64.tar.gz.bin         (~80-100MB) git, curl, python3, 시스템 libs
 #     openclaw/                             OpenClaw 파일 트리 (증분 업데이트 최적화)
 #     playwright-chromium-arm64.tar.gz.bin  (~150-180MB) Chromium headless_shell
@@ -32,7 +32,7 @@ ASSETS_DIR="$PROJECT_DIR/install_time_assets/src/main/assets"
 
 # URLs & Versions
 ROOTFS_URL="https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-arm64.tar.gz"
-NODEJS_VERSION="v24.22.1"
+NODEJS_VERSION="v26.13.0"
 NODEJS_URL="https://nodejs.org/dist/$NODEJS_VERSION/node-$NODEJS_VERSION-linux-arm64.tar.gz"
 PLAYWRIGHT_VERSION="1.49.1"
 BUNDLE_FINGERPRINT_NEEDS_UPDATE="false"
@@ -107,11 +107,18 @@ check_docker() {
 
 # ── 3. 시스템 도구 번들 (Docker Build 1) ──
 TOOLS_FILE="$ASSETS_DIR/system-tools-arm64.tar.gz.bin"
-if [ -f "$TOOLS_FILE" ]; then
+TOOLS_HAS_LIBATOMIC="false"
+if [ -f "$TOOLS_FILE" ] && tar -tzf "$TOOLS_FILE" | grep -E '(^|/)libatomic\.so\.1(\.[0-9]+)*$' >/dev/null; then
+    TOOLS_HAS_LIBATOMIC="true"
+fi
+if [ "$TOOLS_HAS_LIBATOMIC" = "true" ]; then
     echo "[3/6] system-tools-arm64.tar.gz.bin 이미 존재, 건너뜀"
     echo "   크기: $(du -h "$TOOLS_FILE" | cut -f1)"
 else
     echo "[3/6] 시스템 도구 번들 빌드 중 (Docker)..."
+    if [ -f "$TOOLS_FILE" ]; then
+        echo "   Node.js 26 런타임에 필요한 libatomic이 없어 시스템 도구를 갱신합니다"
+    fi
     echo "   git, curl, python3, 시스템 libs, Chromium deps 포함"
     check_docker
 
@@ -129,7 +136,7 @@ else
 
         echo '--- Installing core tools ---'
         apt-get install -y -qq --no-install-recommends \\
-            curl wget git ca-certificates \\
+            curl wget git ca-certificates libatomic1 \\
             sqlite3 \\
             python3 python3-pip python3-venv \\
             openssh-client rsync \\
@@ -779,7 +786,7 @@ else
         set -e
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
-        apt-get install -y -qq --no-install-recommends curl ca-certificates
+        apt-get install -y -qq --no-install-recommends curl ca-certificates libatomic1
 
         echo '--- Installing Node.js ---'
         curl -fsSL https://nodejs.org/dist/$NODEJS_VERSION/node-$NODEJS_VERSION-linux-arm64.tar.gz | tar xz -C /usr/local --strip-components=1

@@ -347,6 +347,11 @@ No cierre ni fuerce la detención de la app mientras la recuperación esté en c
     <string name="settings_ollama_host_address">Dirección del host</string>
     <string name="settings_ollama_docs_link">Abrir documentación de Ollama →</string>
     <string name="settings_openclaw_update_action">Actualizar OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">Reinstalar el motor de OpenClaw</string>
+    <string name="settings_openclaw_reinstall_confirmation">¿Reinstalar solo el motor de OpenClaw incluido en la app?\n\nSe conservarán las cuentas, los ajustes, las conversaciones y los archivos del espacio de trabajo. La puerta de enlace se detendrá durante la instalación.</string>
+    <string name="openclaw_scoped_recovery_action">Recuperar la actualización fallida de OpenClaw</string>
+    <string name="openclaw_scoped_recovery_confirm">Reparar dentro del alcance y reintentar</string>
+    <string name="openclaw_scoped_recovery_confirmation">¿Detener la puerta de enlace y reintentar la actualización con una reparación limitada de un solo uso?\n\nSolo se podrán reparar los metadatos de enlaces físicos huérfanos de los directorios de limpieza del motor administrados por la app si se demuestra que no tienen alias activos en rootfs ni en el montaje /dev/shm privado de la app. No se eliminan cuentas, ajustes, conversaciones ni archivos del espacio de trabajo.\n\nNo se garantiza la conservación de enlaces históricos trasladados fuera de este alcance. Los alias activos, un análisis incompleto, cambios simultáneos o una propiedad incierta detienen la reparación. Este permiso solo se aplica a este intento.</string>
     <string name="settings_openclaw_update_running">Actualizando OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">Actualización disponible: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">OpenClaw instalado: %1$s</string>

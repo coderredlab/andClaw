@@ -336,6 +336,11 @@
     <string name="settings_ollama_host_address">ホストアドレス</string>
     <string name="settings_ollama_docs_link">Ollama ドキュメントを開く →</string>
     <string name="settings_openclaw_update_action">OpenClawを更新</string>
+    <string name="settings_openclaw_reinstall_action">OpenClawエンジンを再インストール</string>
+    <string name="settings_openclaw_reinstall_confirmation">アプリに同梱されたOpenClawエンジンのみを再インストールしますか？\n\nアカウント、設定、会話、ワークスペースのファイルは保持されます。インストール中はゲートウェイが停止します。</string>
+    <string name="openclaw_scoped_recovery_action">失敗したOpenClaw更新を復旧</string>
+    <string name="openclaw_scoped_recovery_confirm">範囲内で修復して再試行</string>
+    <string name="openclaw_scoped_recovery_confirmation">ゲートウェイを停止し、今回限りの範囲を限定した修復で更新を再試行しますか？\n\nアプリ管理下のエンジンクリーンアップ用ディレクトリにある孤立したハードリンクのメタデータのみ、rootfsとアプリ専用の/dev/shmバインド内に有効な別名が存在しないと確認できた場合に修復します。アカウント、設定、会話、ワークスペースのファイルは削除しません。\n\nこの範囲外へ移動された過去のリンクの保持は保証できません。有効な別名、調査の未完了、同時変更、所有権の不確実性がある場合、修復を中止します。この許可は今回の試行にのみ適用されます。</string>
     <string name="settings_openclaw_update_running">OpenClawを更新中…</string>
     <string name="settings_openclaw_update_available_version">更新あり: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">インストール済み OpenClaw: %1$s</string>

@@ -4,21 +4,28 @@ import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import android.os.FileObserver
 import android.os.SystemClock
+import android.system.OsConstants
 import android.util.Log
 import com.coderred.andclaw.data.ChannelConfig
+import com.coderred.andclaw.data.GATEWAY_STARTUP_PHASE_TIMEOUT_MS
 import com.coderred.andclaw.data.OpenAiConnectionMode
 import com.coderred.andclaw.data.GatewayState
 import com.coderred.andclaw.data.GatewayStatus
 import com.coderred.andclaw.data.GatewaySurvivorMetadata
 import com.coderred.andclaw.data.PairingRequest
 import com.coderred.andclaw.data.SessionLogEntry
+import com.coderred.andclaw.data.gatewayStartupDeadlineElapsedMs
 import com.coderred.andclaw.data.readTextFileLinesBounded
+import com.coderred.andclaw.data.projectNativeUnlinkRefusalRows
+import com.coderred.andclaw.service.GatewayService
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -33,6 +40,9 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.util.concurrent.TimeUnit
 
 internal fun githubCopilotAuthEnv(env: Map<String, String> = System.getenv()): Map<String, String> =
@@ -128,6 +138,531 @@ internal fun terminateProcessGracefully(
     return process.waitFor(forceTimeoutMs, TimeUnit.MILLISECONDS)
 }
 
+private val PROC_STAT_FIELD_SEPARATOR = Regex("\\s+")
+
+internal fun matchesGatewayStatIdentity(
+    device: String,
+    inode: String,
+    stat: android.system.StructStat,
+): Boolean = device == java.lang.Long.toUnsignedString(stat.st_dev) &&
+    inode == java.lang.Long.toUnsignedString(stat.st_ino)
+
+/** The native subreaper, not the intermediate runtime launcher, owns the Gateway. */
+internal class GatewayProcessOwnership private constructor(
+    val receipt: File,
+    private val request: File,
+    private val receiptFd: java.io.FileDescriptor,
+    private val requestFd: java.io.FileDescriptor,
+    private val receiptIdentity: android.system.StructStat,
+    private val requestIdentity: android.system.StructStat,
+    private val directoryIdentity: android.system.StructStat,
+    private val bootId: String,
+    private val recoveredPid: Int? = null,
+    private var startTicks: String? = null,
+) {
+    var process: Process? = null
+        private set
+    private var launchedPid: Int? = null
+    val pid: Int get() = recoveredPid ?: launchedPid
+        ?: actualProcessId(checkNotNull(process)).also { launchedPid = it }
+    private val buffer = ByteArray(513)
+    private var treeReaped = false
+    private var requestUnlinked = false
+    private var receiptUnlinked = false
+    private var released = false
+
+    private fun matches(file: File, identity: android.system.StructStat): Boolean =
+        matchesPinned(file, identity, directoryIdentity)
+
+    private fun record(): String? {
+        if (!matches(receipt, receiptIdentity) || !matches(request, requestIdentity)) return null
+        android.system.Os.lseek(receiptFd, 0, android.system.OsConstants.SEEK_SET)
+        val count = android.system.Os.read(receiptFd, buffer, 0, buffer.size)
+        if (count <= 0 || count == buffer.size) return null
+        val text = String(buffer, 0, count, Charsets.US_ASCII)
+        val header = text.substringBefore('\n').split(':')
+        if (header.size != 8 || header[0] != "gateway-v1" || header[1] != bootId ||
+            header[2] != pid.toString() || header[3].startsWith("0") || header[3].startsWith("+") ||
+            header[3].toLongOrNull()?.let { it > 0 } != true ||
+            !matchesGatewayStatIdentity(header[4], header[5], receiptIdentity) ||
+            !matchesGatewayStatIdentity(header[6], header[7], requestIdentity)
+        ) return null
+        val knownStart = startTicks
+        if (knownStart != null && header[3] != knownStart) return null
+        if (knownStart == null) {
+            if (process == null) return null
+            startTicks = header[3]
+        }
+        val body = text.substringAfter('\n', "")
+        if (body != "ready-v1\n" && body != "reaped-v1:125\n" &&
+            !(body.startsWith("ready-v1\nreaped-v1:") && StartupCommandRecovery.parseCompletion(body) != null)
+        ) return null
+        return body
+    }
+
+    @Synchronized
+    fun terminationConfirmed(): Boolean = runCatching {
+        if (treeReaped) return true
+        val exit = StartupCommandRecovery.parseCompletion(record() ?: return false) ?: return false
+        val child = process
+        val confirmed = if (child != null) {
+            child.waitFor(0, TimeUnit.MILLISECONDS) && child.exitValue() == exit
+        } else {
+            val stat = readProcessStat(pid)
+            stat == null || stat.first != startTicks || stat.second == 'Z'
+        }
+        if (confirmed) treeReaped = true
+        confirmed
+    }.getOrDefault(false)
+
+    @Synchronized
+    fun terminate(timeoutMs: Long = GATEWAY_GRACEFUL_STOP_TIMEOUT_MS + GATEWAY_FORCE_STOP_TIMEOUT_MS): Boolean =
+        runCatching {
+            if (terminationConfirmed()) return true
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            while (record()?.startsWith("ready-v1\n") != true) {
+                if (System.nanoTime() >= deadline || process?.isAlive == false) return false
+                Thread.sleep(25)
+            }
+            // Both sides pin this inode and the native header binds its identity.
+            // Never signal a recycled PID or guess a process group/UID tree.
+            android.system.Os.lseek(requestFd, 0, android.system.OsConstants.SEEK_SET)
+            buffer[0] = 1
+            android.system.Os.write(requestFd, buffer, 0, 1)
+            while (!terminationConfirmed()) {
+                if (System.nanoTime() >= deadline) return false
+                Thread.sleep(25)
+            }
+            true
+        }.getOrDefault(false)
+
+    /** A pinned STOP capability is not permission to attach to an answering endpoint. */
+    @Synchronized
+    fun isLiveSupervisor(): Boolean = runCatching {
+        if (terminationConfirmed() || record() != "ready-v1\n") return false
+        if (process?.isAlive == true) return true
+        val proc = File("/proc/$pid")
+        if (android.system.Os.stat(proc.path).st_uid != android.os.Process.myUid()) return false
+        val argv = StartupCommandRecovery.readCommandLine(proc) ?: return false
+        argv.size >= 7 && StartupCommandRecovery.isSupervisorCommand(argv) &&
+            argv[1] == "--supervise-gateway" && argv[2].toIntOrNull()?.let { it > 1 } == true &&
+            argv[3] == receipt.path && argv[4] == request.path && argv[5] == "--" &&
+            readProcessStat(pid)?.let { it.first == startTicks && it.second != 'Z' } == true
+    }.getOrDefault(false)
+
+    @Synchronized
+    fun release(): Boolean = runCatching {
+        if (released) return true
+        if (!terminationConfirmed()) return false
+        // Keep the completion inode until the request unlink succeeds. If the
+        // second unlink fails, retain both pinned descriptors and the already
+        // established ECHILD/exit fact so a later STOP can finish cleanup.
+        if (!requestUnlinked) {
+            if (!matches(request, requestIdentity)) return false
+            android.system.Os.remove(request.path)
+            requestUnlinked = true
+        }
+        if (!receiptUnlinked) {
+            if (!matches(receipt, receiptIdentity)) return false
+            android.system.Os.remove(receipt.path)
+            receiptUnlinked = true
+        }
+        close()
+        released = true
+        true
+    }.getOrDefault(false)
+
+    internal fun closeInspection() = close()
+
+    private fun close() = closeDescriptors(receiptFd, requestFd)
+
+    companion object {
+        private fun closeDescriptors(first: java.io.FileDescriptor?, second: java.io.FileDescriptor?) {
+            var failure: Exception? = null
+            try {
+                if (first != null && first.valid()) android.system.Os.close(first)
+            } catch (error: Exception) {
+                failure = error
+            }
+            try {
+                if (second != null && second.valid()) android.system.Os.close(second)
+            } catch (error: Exception) {
+                if (failure == null) failure = error else failure.addSuppressed(error)
+            }
+            failure?.let { throw it }
+        }
+
+        private fun matchesPinned(
+            file: File, identity: android.system.StructStat, directoryIdentity: android.system.StructStat,
+        ): Boolean {
+            val parent = android.system.Os.lstat(checkNotNull(file.parent))
+            val current = android.system.Os.lstat(file.path)
+            return privateDirectory(parent) && parent.st_dev == directoryIdentity.st_dev &&
+                parent.st_ino == directoryIdentity.st_ino && privateFile(current) &&
+                current.st_dev == identity.st_dev && current.st_ino == identity.st_ino
+        }
+
+        private fun actualProcessId(process: Process): Int = runCatching {
+            (Process::class.java.getMethod("pid").invoke(process) as Long).toInt()
+        }.getOrElse {
+            // Retain the existing Android ProcessImpl fallback on older APIs.
+            process.javaClass.getDeclaredField("pid").run {
+                isAccessible = true
+                getInt(process)
+            }
+        }
+
+        private fun privateFile(stat: android.system.StructStat): Boolean =
+            android.system.OsConstants.S_ISREG(stat.st_mode) &&
+                stat.st_uid == android.os.Process.myUid() && stat.st_nlink == 1L &&
+                stat.st_mode and 0xfff == 0x180
+
+        private fun privateDirectory(stat: android.system.StructStat): Boolean =
+            android.system.OsConstants.S_ISDIR(stat.st_mode) &&
+                stat.st_uid == android.os.Process.myUid() && stat.st_nlink > 0L &&
+                stat.st_mode and 0xfff == 0x1c0
+
+        private fun directory(files: File): File {
+            val root = android.system.Os.lstat(files.path)
+            check(android.system.OsConstants.S_ISDIR(root.st_mode) && root.st_uid == android.os.Process.myUid())
+            val directory = File(files.canonicalFile, "gateway-process-receipts")
+            try {
+                android.system.Os.mkdir(directory.path, 0x1c0)
+            } catch (error: android.system.ErrnoException) {
+                if (error.errno != android.system.OsConstants.EEXIST) throw error
+            }
+            check(privateDirectory(android.system.Os.lstat(directory.path)))
+            return directory
+        }
+
+        private fun readProcessStat(pid: Int): Pair<String, Char>? {
+            val text = try {
+                File("/proc/$pid/stat").readText()
+            } catch (error: java.io.FileNotFoundException) {
+                // Inaccessible is not absent; only ENOENT proves disappearance.
+                try {
+                    android.system.Os.lstat("/proc/$pid")
+                } catch (missing: android.system.ErrnoException) {
+                    if (missing.errno == android.system.OsConstants.ENOENT) return null
+                    throw missing
+                }
+                throw error
+            }
+            val fields = text.substringAfterLast(')').trim().split(PROC_STAT_FIELD_SEPARATOR)
+            return fields[19] to fields[0].single()
+        }
+
+        private fun open(
+            receipt: File, request: File, bootId: String, recoveredPid: Int? = null, start: String? = null,
+            recoverFromReceipt: Boolean = false,
+        ): GatewayProcessOwnership {
+            val directory = android.system.Os.lstat(checkNotNull(receipt.parent))
+            check(privateDirectory(directory))
+            val flags = android.system.OsConstants.O_NOFOLLOW or android.system.OsConstants.O_CLOEXEC or
+                android.system.OsConstants.O_NONBLOCK
+            val receiptFd = android.system.Os.open(receipt.path, flags or android.system.OsConstants.O_RDONLY, 0)
+            try {
+                val requestFd = android.system.Os.open(request.path, flags or android.system.OsConstants.O_RDWR, 0)
+                try {
+                    val receiptStat = android.system.Os.fstat(receiptFd)
+                    val requestStat = android.system.Os.fstat(requestFd)
+                    check(privateFile(receiptStat) && privateFile(requestStat))
+                    var ownerPid = recoveredPid
+                    var ownerStart = start
+                    if (recoverFromReceipt) {
+                        val buffer = ByteArray(513)
+                        val count = android.system.Os.read(receiptFd, buffer, 0, buffer.size)
+                        check(count in 1 until buffer.size)
+                        val header = String(buffer, 0, count, Charsets.US_ASCII).substringBefore('\n').split(':')
+                        check(header.size == 8 && header[0] == "gateway-v1" && header[1] == bootId)
+                        ownerPid = checkNotNull(header[2].toIntOrNull()?.takeIf { it > 1 })
+                        ownerStart = header[3].takeIf { it.toLongOrNull()?.let { ticks -> ticks > 0 } == true }
+                        checkNotNull(ownerStart)
+                    }
+                    return GatewayProcessOwnership(
+                        receipt, request, receiptFd, requestFd, receiptStat, requestStat, directory,
+                        bootId, ownerPid, ownerStart,
+                    ).also {
+                        check(it.matches(receipt, receiptStat) && it.matches(request, requestStat))
+                    }
+                } catch (failure: Throwable) {
+                    android.system.Os.close(requestFd)
+                    throw failure
+                }
+            } catch (failure: Throwable) {
+                android.system.Os.close(receiptFd)
+                throw failure
+            }
+        }
+
+        fun launch(builder: ProcessBuilder, launcher: String, files: File): GatewayProcessOwnership {
+            val bootId = StartupCommandRecovery.readBootId()
+            val receipt = File.createTempFile("gateway-$bootId-", ".receipt", directory(files))
+            val request = File("${receipt.path}.stop")
+            var owned: GatewayProcessOwnership? = null
+            try {
+                android.system.Os.chmod(receipt.path, 0x180)
+                val fd = android.system.Os.open(
+                    request.path, android.system.OsConstants.O_CREAT or android.system.OsConstants.O_EXCL or
+                        android.system.OsConstants.O_WRONLY or android.system.OsConstants.O_CLOEXEC, 0x180,
+                )
+                android.system.Os.close(fd)
+                owned = open(receipt, request, bootId)
+                builder.command(
+                    listOf(launcher, "--supervise-gateway", android.os.Process.myPid().toString(),
+                        receipt.path, request.path, "--") + builder.command(),
+                )
+                owned.process = NativeLaunchAdmission.start(builder, files)
+                return owned
+            } catch (failure: Throwable) {
+                // No operation that can throw follows start(): once launched,
+                // ownership and its proof are always registered together.
+                owned?.close()
+                receipt.delete()
+                request.delete()
+                throw failure
+            }
+        }
+
+        fun retirePreviousBoot(receiptName: String, files: File): Boolean {
+            val previousBoot = checkNotNull(StartupCommandRecovery.gatewayReceiptBootId(receiptName)) {
+                "Required Gateway receipt reference is invalid."
+            }
+            if (previousBoot == StartupCommandRecovery.readBootId()) return false
+            // As in startup-command recovery, a proven kernel boot change
+            // proves the old tree cannot exist, regardless of receipt phase.
+            // Never inspect or signal the now potentially recycled owner PID.
+            val directory = directory(files)
+            val directoryIdentity = android.system.Os.lstat(directory.path)
+            val receipt = File(directory, receiptName)
+            val request = File("${receipt.path}.stop")
+            fun openPrevious(file: File): java.io.FileDescriptor? = try {
+                android.system.Os.open(
+                    file.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NOFOLLOW or
+                        android.system.OsConstants.O_CLOEXEC or android.system.OsConstants.O_NONBLOCK, 0,
+                )
+            } catch (missing: android.system.ErrnoException) {
+                if (missing.errno == android.system.OsConstants.ENOENT) null else throw missing
+            }
+            val receiptFd = openPrevious(receipt)
+            val requestFd = try {
+                openPrevious(request)
+            } catch (failure: Throwable) {
+                closeDescriptors(receiptFd, null)
+                throw failure
+            }
+            try {
+                val receiptIdentity = receiptFd?.let { android.system.Os.fstat(it) }
+                val requestIdentity = requestFd?.let { android.system.Os.fstat(it) }
+                if (receiptIdentity != null) check(matchesPinned(receipt, receiptIdentity, directoryIdentity))
+                if (requestIdentity != null) check(matchesPinned(request, requestIdentity, directoryIdentity))
+                if (receiptFd == null) {
+                    check(requestFd == null) { "Previous-boot request has no matching receipt identity." }
+                } else {
+                    val buffer = ByteArray(513)
+                    val count = android.system.Os.read(receiptFd, buffer, 0, buffer.size)
+                    check(count in 0 until buffer.size)
+                    if (count > 0) {
+                        val text = String(buffer, 0, count, Charsets.US_ASCII)
+                        val prefix = "gateway-v1:$previousBoot:"
+                        if ('\n' !in text) {
+                            check(prefix.startsWith(text) ||
+                                (text.startsWith(prefix) && text.removePrefix(prefix).all { it in '0'..'9' || it == ':' })
+                            ) { "Previous-boot receipt contains unrelated data." }
+                        } else {
+                            val header = text.substringBefore('\n').split(':')
+                            check(header.size == 8 && header[0] == "gateway-v1" && header[1] == previousBoot &&
+                                header[2].toIntOrNull()?.let { it > 1 } == true &&
+                                header[3].toLongOrNull()?.let { it > 0 } == true &&
+                                matchesGatewayStatIdentity(header[4], header[5], checkNotNull(receiptIdentity)) &&
+                                (requestIdentity == null || matchesGatewayStatIdentity(header[6], header[7], requestIdentity))
+                            ) { "Previous-boot receipt boot/inode identity changed." }
+                        }
+                    }
+                }
+                if (requestIdentity != null) {
+                    check(matchesPinned(request, requestIdentity, directoryIdentity))
+                    android.system.Os.remove(request.path)
+                }
+                if (receiptIdentity != null) {
+                    check(matchesPinned(receipt, receiptIdentity, directoryIdentity))
+                    android.system.Os.remove(receipt.path)
+                }
+                return true
+            } finally {
+                closeDescriptors(receiptFd, requestFd)
+            }
+        }
+
+        fun recoverRequired(pid: Int, receiptName: String, files: File): GatewayProcessOwnership {
+            check(pid > 1) { "Required Gateway supervisor PID is missing." }
+            val bootId = StartupCommandRecovery.readBootId()
+            check(StartupCommandRecovery.gatewayReceiptBootId(receiptName) == bootId) {
+                "Required Gateway receipt reference is invalid or belongs to another boot."
+            }
+            val receipt = File(directory(files), receiptName)
+            val request = File("${receipt.path}.stop")
+            val owned = open(receipt, request, bootId, recoverFromReceipt = true)
+            try {
+                check(owned.pid == pid) { "Required Gateway receipt belongs to another supervisor." }
+                checkNotNull(owned.record()) { "Required Gateway receipt boot/start/inode record is invalid." }
+                return owned
+            } catch (failure: Throwable) {
+                owned.close()
+                throw failure
+            }
+        }
+
+        fun recover(pid: Int, files: File): GatewayProcessOwnership? {
+            val recovered = runCatching {
+                val proc = File("/proc/$pid")
+                if (android.system.Os.stat(proc.path).st_uid != android.os.Process.myUid()) return@runCatching null
+                val start = readProcessStat(pid)?.first ?: return@runCatching null
+                val argv = StartupCommandRecovery.readCommandLine(proc) ?: return@runCatching null
+                if (argv.size < 7 || !StartupCommandRecovery.isSupervisorCommand(argv) || argv[1] != "--supervise-gateway" ||
+                    argv[2].toIntOrNull()?.let { it > 1 } != true || argv[5] != "--") return@runCatching null
+                val bootId = StartupCommandRecovery.readBootId()
+                val receipt = File(argv[3])
+                val request = File(argv[4])
+                if (receipt.parentFile?.canonicalFile != directory(files) ||
+                    !receipt.name.startsWith("gateway-$bootId-") || !receipt.name.endsWith(".receipt") ||
+                    request.path != "${receipt.path}.stop") return@runCatching null
+                val owned = open(receipt, request, bootId, pid, start)
+                val valid = runCatching {
+                    owned.record()?.startsWith("ready-v1\n") == true && readProcessStat(pid)?.first == start
+                }.getOrDefault(false)
+                if (!valid) {
+                    owned.close()
+                    return@runCatching null
+                }
+                owned
+            }.getOrNull()
+            if (recovered != null) return recovered
+            check(StartupCommandRecovery.readCommandLine(File("/proc/$pid"))?.getOrNull(1) != "--supervise-gateway") {
+                "Gateway supervisor identity or receipt could not be confirmed."
+            }
+            // A recycled PID must never downgrade an invalid/new supervisor to
+            // a legacy listener merely because the endpoint still answers.
+            val receipts = checkNotNull(directory(files).listFiles {
+                file -> file.name.startsWith("gateway-") && file.name.endsWith(".receipt")
+            })
+            for (receipt in receipts) {
+                val fd = android.system.Os.open(
+                    receipt.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NOFOLLOW or
+                        android.system.OsConstants.O_CLOEXEC or android.system.OsConstants.O_NONBLOCK, 0,
+                )
+                try {
+                    check(privateFile(android.system.Os.fstat(fd)))
+                    val buffer = ByteArray(513)
+                    val count = android.system.Os.read(fd, buffer, 0, buffer.size)
+                    check(count < buffer.size)
+                    if (count <= 0) continue
+                    val header = String(buffer, 0, count, Charsets.US_ASCII).substringBefore('\n').split(':')
+                    if (header.size == 8 && header[0] == "gateway-v1") {
+                        check(header[2].toIntOrNull() != pid) {
+                            "Gateway PID no longer matches its retained boot/start/inode proof."
+                        }
+                    }
+                } finally {
+                    android.system.Os.close(fd)
+                }
+            }
+            return null
+        }
+
+        fun cleanupPrevious(files: File, retire: (Int, String) -> Boolean) {
+            val bootId = StartupCommandRecovery.readBootId()
+            val receipts = directory(files).listFiles {
+                file -> file.name.startsWith("gateway-$bootId-") && file.name.endsWith(".receipt")
+            } ?: throw IllegalStateException("Gateway ownership receipts cannot be inspected.")
+            for (receipt in receipts) {
+                // The native retirement path also covers a crash after stop
+                // unlink. It validates this untrusted PID against the pinned record.
+                val fd = android.system.Os.open(
+                    receipt.path, android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NOFOLLOW or
+                        android.system.OsConstants.O_CLOEXEC or android.system.OsConstants.O_NONBLOCK, 0,
+                )
+                val pid = try {
+                    check(privateFile(android.system.Os.fstat(fd)))
+                    val bytes = ByteArray(513)
+                    val count = android.system.Os.read(fd, bytes, 0, bytes.size)
+                    check(count in 1 until bytes.size)
+                    checkNotNull(String(bytes, 0, count, Charsets.US_ASCII).substringBefore('\n')
+                        .split(':').getOrNull(2)?.toIntOrNull()?.takeIf { it > 1 })
+                } finally {
+                    android.system.Os.close(fd)
+                }
+                check(retire(pid, receipt.name)) { "Previous Gateway tree termination could not be confirmed." }
+            }
+            val remaining = checkNotNull(directory(files).listFiles())
+            check(remaining.none { it.name.startsWith("gateway-$bootId-") && it.name.endsWith(".receipt.stop") }) {
+                "Gateway stop capability has no matching receipt."
+            }
+        }
+    }
+}
+
+/** Observations for an older, unsupervised launch; this never sends a signal. */
+internal class LegacyGatewayTree private constructor(private val identities: List<Identity>) {
+    private data class Identity(val pid: Int, val parent: Int, val started: String, val state: Char)
+
+    fun awaitExit(timeoutMs: Long): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        do {
+            if (runCatching {
+                    identities.all { old ->
+                        val current = read(old.pid)
+                        current == null || current.started != old.started
+                    }
+                }.getOrDefault(false)
+            ) return true
+            if (System.nanoTime() >= deadline) return false
+            Thread.sleep(25)
+        } while (true)
+    }
+
+    companion object {
+        private fun read(pid: Int): Identity? {
+            val proc = File("/proc/$pid")
+            try {
+                if (android.system.Os.stat(proc.path).st_uid != android.os.Process.myUid()) return null
+                val fields = File(proc, "stat").readText().substringAfterLast(')').trim().split(PROC_STAT_FIELD_SEPARATOR)
+                return Identity(pid, fields[1].toInt(), fields[19], fields[0].single())
+            } catch (failure: Exception) {
+                try {
+                    android.system.Os.lstat(proc.path)
+                } catch (missing: android.system.ErrnoException) {
+                    if (missing.errno == android.system.OsConstants.ENOENT) return null
+                    throw missing
+                }
+                throw failure
+            }
+        }
+
+        fun capture(pid: Int?): LegacyGatewayTree? = runCatching {
+            if (pid == null || pid <= 1 || pid == android.os.Process.myPid()) return null
+            val root = read(pid)?.takeIf { it.state != 'Z' } ?: return null
+            val all = checkNotNull(File("/proc").listFiles()).mapNotNull { proc ->
+                val candidate = proc.name.toIntOrNull() ?: return@mapNotNull null
+                val uid = runCatching { android.system.Os.stat(proc.path).st_uid }.getOrNull()
+                if (uid != android.os.Process.myUid()) return@mapNotNull null
+                read(candidate)
+            }
+            val owned = linkedMapOf(pid to root)
+            do {
+                var changed = false
+                for (candidate in all) {
+                    if (candidate.parent in owned && candidate.pid !in owned) {
+                        owned[candidate.pid] = candidate
+                        changed = true
+                    }
+                }
+            } while (changed)
+            LegacyGatewayTree(owned.values.toList())
+        }.getOrNull()
+    }
+}
+
 internal fun shouldClearExitedProcesslessOwnership(
     status: GatewayStatus,
     hasProcessHandle: Boolean,
@@ -156,37 +691,6 @@ private const val MAX_SESSION_LOG_BYTES_PER_FILE = 4 * 1024 * 1024
 private const val MAX_SESSION_LOG_LINES_PER_FILE = 2_000
 private const val GATEWAY_GRACEFUL_STOP_TIMEOUT_MS = 5_000L
 private const val GATEWAY_FORCE_STOP_TIMEOUT_MS = 2_000L
-private const val SIGTERM = 15
-
-internal fun parseListeningSocketInodes(procNetContent: String, port: Int): Set<String> {
-    if (port !in 1..65535) return emptySet()
-
-    val targetPortHex = port.toString(16).uppercase().padStart(4, '0')
-
-    return procNetContent
-        .lineSequence()
-        .drop(1) // 헤더 제외
-        .map { it.trim() }
-        .filter { it.isNotEmpty() }
-        .mapNotNull { line ->
-            val parts = line.split("\\s+".toRegex())
-            val localAddress = parts.getOrNull(1) ?: return@mapNotNull null
-            val state = parts.getOrNull(3) ?: return@mapNotNull null
-            val inode = parts.getOrNull(9) ?: return@mapNotNull null
-
-            if (state != "0A") return@mapNotNull null // LISTEN
-            val localPortHex = localAddress.substringAfterLast(':', "").uppercase()
-            if (localPortHex != targetPortHex) return@mapNotNull null
-            inode.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
-        }
-        .toSet()
-}
-
-internal fun extractSocketInode(fdTarget: String): String? {
-    val match = Regex("""socket:\[(\d+)]""").matchEntire(fdTarget.trim()) ?: return null
-    return match.groupValues[1]
-}
-
 internal fun shouldReattachGatewaySurvivor(
     metadata: GatewaySurvivorMetadata?,
     pidAlive: Boolean,
@@ -226,6 +730,186 @@ internal fun inferGatewayProcessExecutionRuntime(
     }.toSet()
     return inferredRuntimes.singleOrNull()
 }
+
+internal fun buildOpenClawPriorGatewayStopScript(): String = """
+import fs from "node:fs";
+import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { pathToFileURL } from "node:url";
+
+const report = process.stdout.write.bind(process.stdout);
+const reportError = process.stderr.write.bind(process.stderr);
+const suppressOutput = function(_chunk, encoding, callback) {
+  const done = typeof encoding === "function" ? encoding : callback;
+  if (typeof done === "function") queueMicrotask(done);
+  return true;
+};
+process.stdout.write = suppressOutput;
+process.stderr.write = suppressOutput;
+const env = { ...process.env };
+const dist = env.OPENCLAW_DIST_DIR?.trim() || "/usr/local/lib/node_modules/openclaw/dist";
+// Match the app's existing graceful/forced process-stop budgets; these are not SDK --force semantics.
+const TERM_GRACE_MS = 5000;
+const FORCE_GRACE_MS = 2000;
+let phase = "read-scope-discovery";
+function fail() { throw new Error("Prior Gateway ownership could not be verified"); }
+
+async function loadExport(prefix, name) {
+  const found = new Set();
+  for (const file of fs.readdirSync(dist).filter(file => file.startsWith(prefix) && /\.(mjs|js)$/.test(file)).sort()) {
+    const source = fs.readFileSync(path.join(dist, file), "utf8");
+    const aliases = new Set();
+    for (const match of source.matchAll(/export\s*\{([^}]+)\}/g)) {
+      for (const entry of match[1].split(",")) {
+        const parts = entry.trim().split(/\s+as\s+/);
+        if (parts[0] === name) aliases.add(parts[1] || parts[0]);
+      }
+    }
+    if (new RegExp("export\\s+(?:async\\s+)?function\\s+" + name + "\\b").test(source)) aliases.add(name);
+    if (!aliases.size) continue;
+    const module = await import(pathToFileURL(path.join(dist, file)).href);
+    for (const alias of aliases) {
+      const candidate = module[alias];
+      if (typeof candidate !== "function") fail();
+      found.add(candidate);
+    }
+  }
+  if (found.size !== 1) fail();
+  return [...found][0];
+}
+
+function sameOwner(left, right) {
+  return ["owner", "pid", "startedAt", "host", "port", "mode"].every(key => left[key] === right[key]) &&
+    isDeepStrictEqual(left.processNamespace, right.processNamespace);
+}
+function currentForegroundOwner(owner) {
+  return owner && owner.state === "live" && owner.mode === "foreground" && owner.supervisor === null &&
+    typeof owner.owner === "string" && owner.owner.length > 0 && Number.isSafeInteger(owner.pid) && owner.pid > 0 &&
+    Number.isSafeInteger(owner.startedAt) && owner.startedAt >= 0;
+}
+function sourceIdentity(file) {
+  try {
+    const canonical = fs.realpathSync(file);
+    const stat = fs.statSync(canonical, { bigint: true });
+    if (!stat.isFile()) fail();
+    return { canonical, dev: stat.dev, ino: stat.ino };
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+try {
+  const preserveReads = await loadExport("artifact-preserving-state-reads-", "withArtifactPreservingStateReads");
+  await preserveReads(async () => {
+    phase = "official-guard-discovery";
+    const assertUpdateCurrent = await loadExport("service-update-authority-", "assertGatewayServiceUpdateCurrent");
+    const assertMutationAllowed = await loadExport("gateway-supervision-", "assertGatewayServiceMutationAllowed");
+    const assertFallbackAllowed = await loadExport("service-update-authority-", "assertGatewayServiceFallbackAllowed");
+    const readOwner = await loadExport("gateway-owner-lease-", "readGatewayOwnerLease");
+    const readLock = await loadExport("gateway-lock-", "readActiveGatewayLockIdentity");
+    const sameLock = await loadExport("gateway-lock-", "isSameGatewayLockIdentity");
+    const lockPaths = await loadExport("gateway-lock-", "resolveGatewayLockPaths");
+    const readLockSync = await loadExport("gateway-lock-", "readLockPayloadSync");
+    const statePath = await loadExport("openclaw-state-db.paths-", "resolveOpenClawStateSqlitePath");
+    const signalVerified = await loadExport("schtasks-", "signalVerifiedGatewayPidSync");
+    const readBirth = await loadExport("gateway-owner-lease-", "readGatewayLockProcessStartTime");
+    const isAlive = await loadExport("pid-alive-", "isPidAlive");
+    const audit = await loadExport("restart-logs-", "appendGatewayLifecycleAuditLog");
+    const interactive = await loadExport("terminal-interactivity-", "isTerminalInteractive");
+    const ordinaryStop = await loadExport("lifecycle-", "runDaemonStop");
+
+    const assertPolicy = () => {
+      assertUpdateCurrent();
+      assertMutationAllowed("stop the gateway", env);
+      assertFallbackAllowed("unmanaged stop");
+    };
+    phase = "official-service-admission";
+    assertUpdateCurrent();
+    assertMutationAllowed("stop the gateway", env);
+    phase = "current-owner-inspection";
+    const databasePath = statePath(env);
+    const originalSource = sourceIdentity(databasePath);
+    const assertSource = () => {
+      if (!isDeepStrictEqual(sourceIdentity(databasePath), originalSource)) fail();
+    };
+    const owner = readOwner({ env, current: true });
+    assertSource();
+    if (owner && owner.state !== "live") fail();
+    if (!owner || owner.mode !== "foreground") {
+      // Keep the original service/verified-argv consumer, without the mutating top-level CLI bootstrap.
+      await ordinaryStop({ force: true });
+      if (process.exitCode && process.exitCode !== 0) fail();
+      return;
+    }
+    if (!currentForegroundOwner(owner) || !originalSource) fail();
+    assertPolicy();
+    const matchesLock = (lock, lease) => lock && typeof lock.ownerId === "string" &&
+      lock.ownerId === lease.owner && lock.pid === lease.pid && lock.port === lease.port &&
+      lock.startTime === lease.startedAt;
+    phase = "current-lock-inspection";
+    const originalLock = await readLock({ env, requireInspection: true });
+    if (!matchesLock(originalLock, owner)) fail();
+    const paths = lockPaths(env);
+
+    const currentAuthority = () => {
+      // Each invocation reads genuinely current SDK rows; no cached lease becomes a signal grant.
+      const current = readOwner({ env, port: owner.port, current: true });
+      if (!currentForegroundOwner(current) || !sameOwner(owner, current)) fail();
+      assertSource();
+      let physicalLock;
+      for (const file of [paths.ownerLockPath, paths.configLockPath, paths.stateLockPath]) {
+        const observed = readLockSync(file, true);
+        if (observed) { physicalLock = observed; break; }
+      }
+      if (!matchesLock(physicalLock, current) || (physicalLock.role ?? "gateway") !== "gateway" ||
+          !sameLock(originalLock, physicalLock) || physicalLock.processNamespace?.host !== current.host ||
+          !isDeepStrictEqual(physicalLock.processNamespace, current.processNamespace)) fail();
+      if (readBirth(current.pid, process.platform, 1000) !== current.startedAt || !isAlive(current.pid)) fail();
+      assertPolicy();
+      return current;
+    };
+    const originalProcessRunning = () => {
+      const birth = readBirth(owner.pid, process.platform, 1000);
+      if (birth !== null && birth !== owner.startedAt) fail();
+      if (!isAlive(owner.pid)) return false;
+      if (birth !== owner.startedAt) fail();
+      return true;
+    };
+    const waitForOriginalExit = async (timeoutMs) => {
+      const deadline = performance.now() + timeoutMs;
+      while (originalProcessRunning()) {
+        if (performance.now() >= deadline) return false;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      return true;
+    };
+    const requestSignal = (signal, mode) => {
+      // No await from the fresh SDK lease/file/native-birth revalidation through the SDK signal.
+      const current = currentAuthority();
+      signalVerified(current.pid, signal, { env, port: current.port, owner: current });
+      audit(env, { action: "stop", source: "cli", mode, pid: current.pid, interactive: interactive() });
+    };
+
+    phase = "verified-owner-term";
+    requestSignal("SIGTERM", "sigterm");
+    phase = "original-owner-grace";
+    if (!await waitForOriginalExit(TERM_GRACE_MS)) {
+      // The app's existing bounded escalation is authorized anew, never by the pre-TERM lease.
+      // If that genuine SDK authority disappeared while the process survived, fail without signaling.
+      phase = "verified-owner-kill";
+      requestSignal("SIGKILL", "sigkill");
+      phase = "original-owner-forced-exit";
+      if (!await waitForOriginalExit(FORCE_GRACE_MS)) fail();
+    }
+  }, { agentDatabases: true });
+  // The app still separately verifies its captured descendants and a free port. This is not ECHILD proof.
+  report("[andClaw] Prior Gateway lifecycle stop request completed.\n");
+} catch {
+  reportError("[andClaw] Prior Gateway lifecycle stop request failed safely. phase=" + phase + ".\n");
+  process.exitCode = 1;
+}
+""".trimIndent()
 
 internal fun buildOpenClawPairingDenyScript(): String = """
 import fs from "node:fs";
@@ -724,15 +1408,11 @@ class ProcessManager(
     companion object {
         private const val TAG = "ProcessManager"
         private const val GATEWAY_PORT = 18789
-        private val GATEWAY_READY_LOG_PATTERN = Regex(
-            """\[gateway](?:\s|\x1B\[[0-?]*[ -/]*[@-~])+(?:gateway )?ready(?:\s|\x1B\[[0-?]*[ -/]*[@-~])*$""",
-        )
         private const val DEFAULT_MEMORY_SEARCH_PROVIDER = "auto"
         private const val OPENCLAW_PATCH_VERSION = "openclaw-patch-v15-cancellation-provenance-diagnostics"
         private const val OPENCLAW_STARTUP_MAINTENANCE_VERSION = "v8"
         private const val OPENCLAW_STARTUP_MAINTENANCE_MARKER =
             "root/.openclaw/.andclaw-startup-maintenance"
-        private const val OPENCLAW_STARTUP_MAINTENANCE_TIMEOUT_MS = 300_000L
         private const val OPENCLAW_DOCTOR_COMPLETION_OUTPUT_LINE = "Doctor complete."
         private const val OPENCLAW_DOCTOR_CLEANUP_GRACE_MS = 10_000L
         private const val OPENCLAW_EXEC_APPROVALS_LEGACY_PATH =
@@ -808,10 +1488,13 @@ class ProcessManager(
         val runtime: ExecutionRuntime,
         val startedAtElapsedMs: Long,
         val commands: StartupCommandLifetime = StartupCommandLifetime(),
+        val listenerBound: CompletableDeferred<Unit> = CompletableDeferred(),
         var pendingSurvivor: GatewaySurvivorMetadata? = null,
     ) {
-        fun hasPendingSurvivor(): Boolean =
-            pendingSurvivor?.pid?.let { it > 0 && File("/proc/$it").exists() } == true
+        fun hasPendingSurvivor(): Boolean = pendingSurvivor?.let {
+            it.requiresGatewayTreeProof || it.gatewayTreeReceipt != null ||
+                (it.pid > 0 && File("/proc/${it.pid}").exists())
+        } == true
     }
 
     private data class RunningAttempt(
@@ -829,6 +1512,8 @@ class ProcessManager(
     private data class StopClaim(
         val state: GatewayState,
         val process: Process?,
+        val ownership: GatewayProcessOwnership?,
+        val ownershipUnconfirmed: Boolean,
         val runningAttempt: RunningAttempt?,
         val alreadyStopped: Boolean,
         val startupWriter: StartupAttempt?,
@@ -836,6 +1521,98 @@ class ProcessManager(
 
     private val startupAttemptLock = Any()
     private val stopLock = Any()
+    private var scopedEngineRecovery: ScopedEngineRecovery? = null
+    private var stopRequestGeneration = 0L
+
+    fun currentStopRequestGeneration(): Long = synchronized(startupAttemptLock) { stopRequestGeneration }
+
+    internal fun isServiceStartupAllowed(expectedStopRequestGeneration: Long? = null): Boolean =
+        synchronized(startupAttemptLock) {
+            scopedEngineRecovery == null && !GatewayService.hasRetiringServiceActions() &&
+                (expectedStopRequestGeneration == null || expectedStopRequestGeneration == stopRequestGeneration)
+        }
+
+    internal fun registerServiceStopRequest() {
+        val recovery = synchronized(startupAttemptLock) {
+            stopRequestGeneration += 1
+            scopedEngineRecovery
+        }
+        recovery?.cancel()
+    }
+
+    internal fun stopAfterServiceStopRequest(survivorMetadata: GatewaySurvivorMetadata?): ProcessStopResult =
+        stopWithEngineRecoveryOwner(survivorMetadata, recoveryOwner = null)
+
+    /** Valid only during one confirmed action, while Gateway startup admission is closed. */
+    class ScopedEngineRecovery internal constructor(
+        private val coordinator: ProcessManager,
+        private val job: Job,
+    ) {
+        internal val commands = StartupCommandLifetime().apply { bindJob(job) }
+        @Volatile
+        private var active = true
+
+        internal fun requireActive(manager: ProrootManager) {
+            val registered = synchronized(coordinator.startupAttemptLock) {
+                coordinator.scopedEngineRecovery === this
+            }
+            check(active && registered && coordinator.prorootManager === manager) {
+                "Stopped-writer recovery authorization is no longer valid."
+            }
+            commands.ensureActive()
+        }
+
+        internal fun close() {
+            active = false
+        }
+
+        internal fun cancel() {
+            commands.invalidate()
+            job.cancel()
+        }
+    }
+
+    suspend fun <T> withConfirmedScopedEngineRecovery(
+        survivorMetadata: GatewaySurvivorMetadata?,
+        beforeStop: suspend () -> Unit,
+        action: suspend (ScopedEngineRecovery) -> T,
+    ): T = coroutineScope {
+        val authorization = ScopedEngineRecovery(this@ProcessManager, checkNotNull(currentCoroutineContext()[Job]))
+        synchronized(startupAttemptLock) {
+            check(scopedEngineRecovery == null) { "Another engine recovery is already running." }
+            scopedEngineRecovery = authorization
+        }
+        // An interrupted service join is not proof that its preparation writer stopped.
+        // Keep admission closed until a later explicit STOP consumes the failed recovery.
+        var serviceQuiescenceConfirmed = false
+        try {
+            authorization.commands.beginWork()
+            GatewayService.quiesceForScopedEngineRecovery(this@ProcessManager)
+            serviceQuiescenceConfirmed = true
+            authorization.requireActive(prorootManager)
+            beforeStop()
+            val stopped = withContext(Dispatchers.IO) {
+                stopWithEngineRecoveryOwner(survivorMetadata, authorization)
+            }
+            check(stopped == ProcessStopResult.STOPPED && gatewayState.value.status == GatewayStatus.STOPPED) {
+                "Gateway and startup command termination could not be confirmed. Engine recovery aborted."
+            }
+            currentCoroutineContext().ensureActive()
+            action(authorization)
+        } finally {
+            authorization.commands.finishWork()
+            authorization.close()
+            synchronized(startupAttemptLock) {
+                if (
+                    scopedEngineRecovery === authorization &&
+                    serviceQuiescenceConfirmed &&
+                    authorization.commands.isQuiescent()
+                ) {
+                    scopedEngineRecovery = null
+                }
+            }
+        }
+    }
 
     @Volatile
     private var gatewayAttemptSnapshot = GatewayAttemptSnapshot(
@@ -860,6 +1637,7 @@ class ProcessManager(
     val logLines: StateFlow<List<String>> = _logLines.asStateFlow()
 
     private var process: Process? = null
+    private var gatewayOwnership: GatewayProcessOwnership? = null
     private var outputJob: Job? = null
     private var uptimeJob: Job? = null
     private var startTime: Long = 0L
@@ -867,6 +1645,9 @@ class ProcessManager(
     private var startupJob: Job? = null
     private var startupAttemptGeneration: Long = 0L
     private var startupWriter: StartupAttempt? = null
+    @Volatile
+    internal var lastReleasedGatewayTreeReceipt: String? = null
+        private set
 
     private val _dashboardUrl = MutableStateFlow<String?>(null)
     val dashboardUrl: StateFlow<String?> = _dashboardUrl.asStateFlow()
@@ -924,6 +1705,38 @@ class ProcessManager(
     val isRunning: Boolean
         get() = gatewayAttemptSnapshot.status == GatewayStatus.RUNNING
 
+    /** Reconcile before both the retained-writer and ERROR admission barriers. */
+    private fun reconcileRetainedGatewayClaim() = synchronized(startupAttemptLock) {
+        if (gatewayAttemptSnapshot.status != GatewayStatus.ERROR) return@synchronized
+        val writer = startupWriter
+        if (writer != null && !writer.commands.isQuiescent()) return@synchronized
+        val state = _gatewayState.value
+        val pending = writer?.pendingSurvivor
+        val receipt = state.gatewayTreeReceipt ?: pending?.gatewayTreeReceipt ?: return@synchronized
+        val pid = state.pid ?: pending?.pid ?: return@synchronized
+        if (state.gatewayTreeReceipt != null && pending?.gatewayTreeReceipt != null &&
+            state.gatewayTreeReceipt != pending.gatewayTreeReceipt
+        ) return@synchronized
+        if (gatewayOwnership?.receipt?.name?.let { it != receipt } == true) return@synchronized
+        val consumed = try {
+            prorootManager.validateRequiredGatewayProcess(pid, receipt)
+        } catch (failure: Exception) {
+            addLog("[andClaw] Gateway ownership reconciliation remains unconfirmed: ${failure.message}")
+            false
+        }
+        if (!consumed) return@synchronized
+        if (gatewayOwnership?.receipt?.name == receipt) {
+            gatewayOwnership?.closeInspection()
+            gatewayOwnership = null
+        }
+        process = null
+        if (pending?.gatewayTreeReceipt == receipt) writer?.pendingSurvivor = null
+        lastReleasedGatewayTreeReceipt = receipt
+        startTime = 0L
+        gatewayAttemptSnapshot = gatewayAttemptSnapshot.copy(runningAttempt = null)
+        _gatewayState.value = state.copy(pid = null, requiresGatewayTreeProof = false, gatewayTreeReceipt = null)
+    }
+
     private fun beginStartupAttemptIfAllowed(
         runtime: ExecutionRuntime,
         nowElapsedMs: Long = SystemClock.elapsedRealtime(),
@@ -934,7 +1747,9 @@ class ProcessManager(
         if (finishingWriter != null && !finishingWriter.commands.awaitQuiescent(2_000L)) {
             return@admission null
         }
+        reconcileRetainedGatewayClaim()
         synchronized(startupAttemptLock) attemptLocked@ {
+            if (scopedEngineRecovery != null || GatewayService.hasRetiringServiceActions()) return@attemptLocked null
             var current = gatewayAttemptSnapshot
             val previousWriter = startupWriter
             if (previousWriter != null) {
@@ -945,7 +1760,8 @@ class ProcessManager(
             }
             val currentPid = _gatewayState.value.pid
             if (
-                shouldClearExitedProcesslessOwnership(
+                gatewayOwnership == null && !_gatewayState.value.requiresGatewayTreeProof &&
+                _gatewayState.value.gatewayTreeReceipt == null && shouldClearExitedProcesslessOwnership(
                     status = current.status,
                     hasProcessHandle = process != null,
                     pid = currentPid,
@@ -963,7 +1779,8 @@ class ProcessManager(
                 current.status != GatewayStatus.STOPPED &&
                     current.status != GatewayStatus.ERROR -> null
                 current.status == GatewayStatus.ERROR &&
-                    (process != null || _gatewayState.value.pid != null) -> null
+                    (process != null || _gatewayState.value.pid != null ||
+                        _gatewayState.value.requiresGatewayTreeProof || _gatewayState.value.gatewayTreeReceipt != null) -> null
                 else -> {
                     val attempt = StartupAttempt(
                         generation = ++startupAttemptGeneration,
@@ -981,6 +1798,8 @@ class ProcessManager(
                         uptime = 0L,
                         errorMessage = null,
                         pid = null,
+                        requiresGatewayTreeProof = false,
+                        gatewayTreeReceipt = null,
                         dashboardReady = false,
                         startupAttemptGeneration = attempt.generation,
                         startupStartedAtElapsedMs = attempt.startedAtElapsedMs,
@@ -1007,7 +1826,11 @@ class ProcessManager(
     private fun publishRunningAttempt(attempt: StartupAttempt): Boolean =
         synchronized(startupAttemptLock) {
             val current = gatewayAttemptSnapshot
-            if (current.startupAttempt !== attempt || current.status != GatewayStatus.STARTING) {
+            val state = _gatewayState.value
+            val deadlineExpired = attempt.runtime == ExecutionRuntime.PROROOT &&
+                state.gatewayStartedAtElapsedMs >= 0L &&
+                SystemClock.elapsedRealtime() >= gatewayStartupDeadlineElapsedMs(state)
+            if (current.startupAttempt !== attempt || current.status != GatewayStatus.STARTING || deadlineExpired) {
                 false
             } else {
                 gatewayAttemptSnapshot = GatewayAttemptSnapshot(
@@ -1070,6 +1893,20 @@ class ProcessManager(
             ) {
                 throw kotlinx.coroutines.CancellationException("Startup attempt invalidated during survivor reattach")
             }
+            val proofRequired = metadata.requiresGatewayTreeProof || metadata.gatewayTreeReceipt != null
+            if (process == null && gatewayOwnership == null) {
+                gatewayOwnership = if (proofRequired) {
+                    prorootManager.recoverRequiredGatewayProcess(metadata.pid, checkNotNull(metadata.gatewayTreeReceipt))
+                } else {
+                    prorootManager.recoverGatewayProcess(metadata.pid)
+                }
+            }
+            if (proofRequired) {
+                val owned = checkNotNull(gatewayOwnership) { "Required Gateway tree proof is unavailable." }
+                check(owned.receipt.name == metadata.gatewayTreeReceipt && owned.isLiveSupervisor()) {
+                    "Required Gateway supervisor no longer owns a live Gateway tree."
+                }
+            }
             val generation = ++startupAttemptGeneration
             gatewayAttemptSnapshot = GatewayAttemptSnapshot(
                 status = GatewayStatus.RUNNING,
@@ -1083,6 +1920,8 @@ class ProcessManager(
                 status = GatewayStatus.RUNNING,
                 uptime = 0L,
                 pid = metadata.pid,
+                requiresGatewayTreeProof = proofRequired || gatewayOwnership != null,
+                gatewayTreeReceipt = gatewayOwnership?.receipt?.name ?: metadata.gatewayTreeReceipt,
                 errorMessage = null,
                 dashboardReady = true,
             )
@@ -1195,7 +2034,10 @@ class ProcessManager(
         // STARTING 판단과 generation 소유권 생성을 한 snapshot 전환으로 묶는다.
         // duplicate START는 전환 전이면 startup generation에, 전환 후면 running generation에 합류한다.
         val attempt = beginStartupAttemptIfAllowed(runtimeSnapshot) ?: return@startLocked
-        attempt.pendingSurvivor = survivorMetadata
+        val retainedSurvivor = survivorMetadata?.takeUnless {
+            it.gatewayTreeReceipt != null && it.gatewayTreeReceipt == lastReleasedGatewayTreeReceipt
+        }
+        attempt.pendingSurvivor = retainedSurvivor
 
         val normalizedMemorySearchProvider = normalizeMemorySearchProvider(memorySearchProvider)
         val normalizedMemorySearchApiKey = memorySearchApiKey.trim()
@@ -1225,8 +2067,10 @@ class ProcessManager(
 
         val attemptJob = newScope.launch(start = CoroutineStart.LAZY) {
             var launchedProcess: Process? = null
+            var launchedOwnership: GatewayProcessOwnership? = null
             var localOutputJob: Job? = null
             var localUptimeJob: Job? = null
+            var localReadinessJob: Job? = null
             var launchedPid: Int? = null
 
             suspend fun ensureStartupAttemptStillValid() {
@@ -1238,10 +2082,48 @@ class ProcessManager(
             }
 
             try {
+                val proofRequired = retainedSurvivor?.let {
+                    it.requiresGatewayTreeProof || it.gatewayTreeReceipt != null
+                } == true
+                var previousBootRetired = false
+                if (proofRequired) {
+                    val metadata = checkNotNull(retainedSurvivor)
+                    synchronized(startupAttemptLock) {
+                        check(gatewayAttemptSnapshot.startupAttempt === attempt)
+                        startTime = metadata.launchedAtEpochMs
+                        gatewayAttemptSnapshot = gatewayAttemptSnapshot.copy(
+                            runningAttempt = metadata.runtime?.let {
+                                RunningAttempt(attempt.generation, it, metadata.launchedAtEpochMs)
+                            },
+                        )
+                        _gatewayState.value = _gatewayState.value.copy(
+                            pid = metadata.pid.takeIf { it > 0 }, requiresGatewayTreeProof = true,
+                            gatewayTreeReceipt = metadata.gatewayTreeReceipt,
+                        )
+                    }
+                    previousBootRetired = prorootManager.validateRequiredGatewayProcess(
+                        metadata.pid, checkNotNull(metadata.gatewayTreeReceipt),
+                    )
+                    if (previousBootRetired) {
+                        ensureStartupAttemptStillValid()
+                        synchronized(startupAttemptLock) {
+                            check(gatewayAttemptSnapshot.startupAttempt === attempt)
+                            lastReleasedGatewayTreeReceipt = metadata.gatewayTreeReceipt
+                            attempt.pendingSurvivor = null
+                            startTime = 0L
+                            gatewayAttemptSnapshot = gatewayAttemptSnapshot.copy(runningAttempt = null)
+                            _gatewayState.value = _gatewayState.value.copy(
+                                pid = null, requiresGatewayTreeProof = false, gatewayTreeReceipt = null,
+                            )
+                        }
+                    }
+                }
                 prorootManager.awaitPreviousStartupCommands()
                 ensureStartupAttemptStillValid()
-                val survivorPidAlive = survivorMetadata?.pid?.let { pid ->
-                    pid > 0 && File("/proc/$pid").exists()
+                val survivorPidAlive = !previousBootRetired && retainedSurvivor?.let { metadata ->
+                    if (proofRequired) prorootManager.isRequiredGatewayProcessLive(
+                        metadata.pid, checkNotNull(metadata.gatewayTreeReceipt),
+                    ) else metadata.pid > 0 && File("/proc/${metadata.pid}").exists()
                 } == true
                 val survivorHealthy = if (survivorPidAlive) {
                     probeGatewayHealthDirect(timeoutMs = 2_500L)
@@ -1250,13 +2132,13 @@ class ProcessManager(
                 }
                 if (
                     shouldReattachGatewaySurvivor(
-                        metadata = survivorMetadata,
+                        metadata = retainedSurvivor,
                         pidAlive = survivorPidAlive,
                         healthCheckPassed = survivorHealthy,
                     )
                 ) {
                     ensureStartupAttemptStillValid()
-                    val reattachedMetadata = checkNotNull(survivorMetadata)
+                    val reattachedMetadata = checkNotNull(retainedSurvivor)
                     val survivorRuntime = restoreRunningExecutionRuntimeFromSurvivor(
                         metadata = reattachedMetadata,
                         expectedStartupGeneration = attempt.generation,
@@ -1269,21 +2151,44 @@ class ProcessManager(
                     return@launch
                 }
 
-                if (!prorootManager.isRuntimeAvailable(runtimeSnapshot)) {
+                val runtimeAvailable = prorootManager.isRuntimeAvailable(runtimeSnapshot)
+                ensureStartupAttemptStillValid()
+                if (!runtimeAvailable) {
                     val runtimeUnavailableMessage =
                         "Selected runtime (${runtimeSnapshot.storageValue}) is not available."
-                    synchronized(startupAttemptLock) {
-                        if (gatewayAttemptSnapshot.startupAttempt === attempt) {
-                            gatewayAttemptSnapshot = GatewayAttemptSnapshot(status = GatewayStatus.ERROR)
-                            _gatewayState.value = _gatewayState.value.copy(
-                                status = GatewayStatus.ERROR,
-                                errorMessage = runtimeUnavailableMessage,
-                                pid = null,
-                            )
-                            addLog("[andClaw] $runtimeUnavailableMessage")
-                        }
+                    throw IllegalStateException(runtimeUnavailableMessage)
+                }
+
+                prorootManager.cleanupPreviousGatewayProcesses()
+                ensureStartupAttemptStillValid()
+                val previousTree = if (proofRequired) null else LegacyGatewayTree.capture(attempt.pendingSurvivor?.pid)
+                attempt.commands.commitIfActive { ensurePatchFile() }
+                val legacyStopRequested = !proofRequired && requestPriorGatewayStop(
+                    attempt.pendingSurvivor?.runtime ?: runtimeSnapshot, attempt.commands,
+                )
+                ensureStartupAttemptStillValid()
+                if (previousTree != null) {
+                    check(legacyStopRequested && previousTree.awaitExit(
+                        GATEWAY_GRACEFUL_STOP_TIMEOUT_MS + GATEWAY_FORCE_STOP_TIMEOUT_MS,
+                    )) { "Previous Gateway survivor tree termination could not be confirmed." }
+                }
+                check(proofRequired || !attempt.hasPendingSurvivor()) {
+                    "Previous Gateway survivor termination could not be confirmed."
+                }
+                check(waitForPortReleaseGracefully(GATEWAY_PORT, 2_500L)) {
+                    "Gateway port $GATEWAY_PORT release could not be confirmed before startup."
+                }
+                synchronized(startupAttemptLock) {
+                    check(gatewayAttemptSnapshot.startupAttempt === attempt)
+                    attempt.pendingSurvivor = null
+                    if (proofRequired) {
+                        lastReleasedGatewayTreeReceipt = retainedSurvivor?.gatewayTreeReceipt
+                        startTime = 0L
+                        gatewayAttemptSnapshot = gatewayAttemptSnapshot.copy(runningAttempt = null)
+                        _gatewayState.value = _gatewayState.value.copy(
+                            pid = null, requiresGatewayTreeProof = false, gatewayTreeReceipt = null,
+                        )
                     }
-                    return@launch
                 }
 
                 ensureStartupAttemptStillValid()
@@ -1295,13 +2200,7 @@ class ProcessManager(
                 }
                 ensureStartupAttemptStillValid()
 
-                // 기존 게이트웨이 인스턴스 정리 (supervised + orphan 프로세스)
-                stopSupervisedGatewayIfRunning(attempt.commands)
-                ensureStartupAttemptStillValid()
-                killOrphanGatewayProcesses()
-                ensureStartupAttemptStillValid()
                 attempt.commands.commitIfActive {
-                    ensurePatchFile()
                     invalidateCompileCacheIfVersionChanged()
                 }
                 ensureStartupAttemptStillValid()
@@ -1360,10 +2259,9 @@ class ProcessManager(
                     put("PLAYWRIGHT_BROWSERS_PATH", "/root/.cache/ms-playwright")
                     put("RUST_LOG", ProrootManager.CODEX_RUST_LOG_FILTER)
                     put("RUST_BACKTRACE", "1")
-                    val prorootGatewayLog = File(prorootManager.rootfsDir, "tmp/proroot-gateway.log").absolutePath
+                    val prorootGatewayLog = ProrootGatewayLog.hostFile(prorootManager.rootfsDir).absolutePath
                     put("PROROOT_LOG_APPEND", prorootGatewayLog)
                     put("PROROOT_STUB_LOG", prorootGatewayLog)
-                    put("PROROOT_STUB_TRACE_DYN", "1")
                     put("PROROOT_STUB_BLOCK_TARGET_SECCOMP", "1")
                     put("PROROOT_STUB_PRESERVE_SIGSEGV", "1")
                     put("OPENCLAW_CODEX_APP_SERVER_BIN", ProrootManager.OPENCLAW_CODEX_APP_SERVER_WRAPPER)
@@ -1414,6 +2312,11 @@ class ProcessManager(
                     }
                 }
                 val env = prorootManager.buildEnvironment(extraEnv, runtimeSnapshot)
+                val gatewayConfig = JSONObject(
+                    File(prorootManager.rootfsDir, "root/.openclaw/openclaw.json").readText(),
+                ).optJSONObject("gateway")
+                val startupUsesTls = gatewayConfig?.optJSONObject("tls")?.optBoolean("enabled") == true
+                val startupAuthToken = gatewayConfig?.optJSONObject("auth")?.optString("token", "").orEmpty()
 
                 // 프로세스 시작
                 val pb = ProcessBuilder(cmd).redirectErrorStream(true)
@@ -1434,18 +2337,24 @@ class ProcessManager(
                     ) {
                         null
                     } else {
-                        val startedProcess = pb.start()
+                        val owned = prorootManager.launchGatewayProcess(pb)
+                        val startedProcess = checkNotNull(owned.process)
+                        launchedOwnership = owned
+                        gatewayOwnership = owned
                         val gatewayStartedAtElapsedMs = SystemClock.elapsedRealtime()
                         launchedProcess = startedProcess
                         runCatching { startedProcess.outputStream.close() }
                         process = startedProcess
                         attempt.pendingSurvivor = null
                         startTime = System.currentTimeMillis()
-                        launchedPid = getProcessId(startedProcess)
+                        gatewayUsesTls = startupUsesTls
+                        launchedPid = owned.pid
                         _gatewayState.value = _gatewayState.value.copy(
                             status = GatewayStatus.STARTING,
                             uptime = 0L,
                             pid = launchedPid,
+                            requiresGatewayTreeProof = true,
+                            gatewayTreeReceipt = owned.receipt.name,
                             dashboardReady = false,
                             gatewayStartedAtElapsedMs = gatewayStartedAtElapsedMs,
                         )
@@ -1462,6 +2371,29 @@ class ProcessManager(
                 }
                 outputJob = localOutputJob
 
+                localReadinessJob = newScope.launch {
+                    // Bind the response to this process's listener, not an unrelated occupied port.
+                    attempt.listenerBound.await()
+                    val readinessClient = GatewayWsClient(prorootManager, startupUsesTls)
+                    while (isActive && acceptedProcess.isAlive &&
+                        currentStartupAttempt(attempt.generation) === attempt
+                    ) {
+                        val remainingMs = if (attempt.runtime == ExecutionRuntime.PROROOT) {
+                            gatewayStartupDeadlineElapsedMs(_gatewayState.value) - SystemClock.elapsedRealtime()
+                        } else {
+                            2_000L
+                        }
+                        if (remainingMs <= 0L) return@launch
+                        if (readinessClient.probeGatewayReadiness(startupAuthToken, minOf(2_000L, remainingMs)) &&
+                            acceptedProcess.isAlive && publishRunningAttempt(attempt)
+                        ) {
+                            addLog("[andClaw] Gateway is ready!")
+                            return@launch
+                        }
+                        delay(minOf(1_000L, remainingMs))
+                    }
+                }
+
                 // uptime 카운터
                 localUptimeJob = newScope.launch {
                     while (isActive) {
@@ -1477,6 +2409,7 @@ class ProcessManager(
                     acceptedProcess.waitFor()
                 }
 
+                localReadinessJob?.cancel()
                 localUptimeJob?.cancel()
                 val ownsAttempt = synchronized(startupAttemptLock) {
                     val current = gatewayAttemptSnapshot
@@ -1511,28 +2444,34 @@ class ProcessManager(
                 // 단, 취소 시 이미 띄운 프로세스가 살아있으면 명시적으로 정리해서 포트 점유를 방지한다.
                 localOutputJob?.cancel()
                 localUptimeJob?.cancel()
+                localReadinessJob?.cancel()
                 val cancelledProcess = launchedProcess
-                val cancellationTerminationConfirmed = cancelledProcess == null ||
-                    if (!cancelledProcess.isAlive) {
-                        true
-                    } else {
-                        addLog("[andClaw] Cancelling in-flight gateway start; killing spawned process")
-                        runCatching { cancelledProcess.destroyForcibly() }
-                        runCatching {
-                            cancelledProcess.waitFor(2, TimeUnit.SECONDS)
-                        }.getOrDefault(false)
-                    }
+                val cancelledOwnership = launchedOwnership
+                var cancellationTerminationConfirmed = cancelledProcess == null ||
+                    (cancelledOwnership?.terminate() == true &&
+                        waitForPortReleaseGracefully(GATEWAY_PORT, GATEWAY_FORCE_STOP_TIMEOUT_MS))
                 if (cancellationTerminationConfirmed && cancelledProcess != null) {
                     synchronized(startupAttemptLock) {
-                        if (process === cancelledProcess) {
-                            process = null
-                            clearRunningAttempt(attempt.generation)
+                        if (process === cancelledProcess && gatewayAttemptSnapshot.status != GatewayStatus.STOPPING) {
+                            if (gatewayOwnership === cancelledOwnership && cancelledOwnership?.release() == true) {
+                                lastReleasedGatewayTreeReceipt = cancelledOwnership.receipt.name
+                                gatewayOwnership = null
+                                process = null
+                                clearRunningAttempt(attempt.generation)
+                                _gatewayState.value = _gatewayState.value.copy(
+                                    pid = null, requiresGatewayTreeProof = false, gatewayTreeReceipt = null,
+                                )
+                            } else {
+                                cancellationTerminationConfirmed = false
+                            }
                         }
                     }
                 }
                 if (!cancellationTerminationConfirmed && cancelledProcess != null) {
                     synchronized(startupAttemptLock) {
-                        if (process === cancelledProcess && _gatewayState.value.pid == launchedPid) {
+                        if (process === cancelledProcess && _gatewayState.value.pid == launchedPid &&
+                            gatewayAttemptSnapshot.status != GatewayStatus.STOPPING
+                        ) {
                             gatewayAttemptSnapshot = GatewayAttemptSnapshot(
                                 status = GatewayStatus.ERROR,
                                 runningAttempt = RunningAttempt(
@@ -1560,6 +2499,10 @@ class ProcessManager(
                             launchedProcess != null &&
                                 process === launchedProcess &&
                                 _gatewayState.value.pid == launchedPid
+                        val retainedNative = attempt.pendingSurvivor?.takeIf {
+                            it.requiresGatewayTreeProof || it.gatewayTreeReceipt != null
+                        }
+                        if (!ownsLaunchedProcess && retainedNative != null) startTime = retainedNative.launchedAtEpochMs
                         gatewayAttemptSnapshot = GatewayAttemptSnapshot(
                             status = GatewayStatus.ERROR,
                             runningAttempt = if (ownsLaunchedProcess) {
@@ -1568,6 +2511,10 @@ class ProcessManager(
                                     runtime = attempt.runtime,
                                     startedAtEpochMs = startTime.takeIf { it > 0L },
                                 )
+                            } else if (retainedNative != null) {
+                                retainedNative.runtime?.let {
+                                    RunningAttempt(attempt.generation, it, retainedNative.launchedAtEpochMs)
+                                }
                             } else {
                                 null
                             },
@@ -1575,11 +2522,15 @@ class ProcessManager(
                         _gatewayState.value = _gatewayState.value.copy(
                             status = GatewayStatus.ERROR,
                             errorMessage = e.message,
-                            pid = _gatewayState.value.pid.takeIf { ownsLaunchedProcess },
+                            pid = if (ownsLaunchedProcess) _gatewayState.value.pid else retainedNative?.pid?.takeIf { it > 0 },
+                            requiresGatewayTreeProof = ownsLaunchedProcess || retainedNative != null,
+                            gatewayTreeReceipt = if (ownsLaunchedProcess) _gatewayState.value.gatewayTreeReceipt
+                                else retainedNative?.gatewayTreeReceipt,
                         )
                     }
                 }
             } finally {
+                localReadinessJob?.cancel()
                 if (startupJob === currentCoroutineContext()[Job]) {
                     startupJob = null
                 }
@@ -1625,17 +2576,25 @@ class ProcessManager(
             finishedProcess.isAlive ||
             process !== finishedProcess ||
             _gatewayState.value.pid != expectedPid ||
-            !ownsGeneration
+            !ownsGeneration ||
+            current.status == GatewayStatus.STOPPING ||
+            gatewayOwnership?.takeIf { it.process === finishedProcess }?.terminationConfirmed() != true ||
+            GatewayPortProbe.probe(GATEWAY_PORT) != PortOccupancy.FREE ||
+            gatewayOwnership?.release() != true
         ) {
             return@synchronized false
         }
+        lastReleasedGatewayTreeReceipt = gatewayOwnership?.receipt?.name
+        gatewayOwnership = null
         process = null
         startTime = 0L
         gatewayAttemptSnapshot = current.copy(
             startupAttempt = null,
             runningAttempt = null,
         )
-        _gatewayState.value = _gatewayState.value.copy(pid = null)
+        _gatewayState.value = _gatewayState.value.copy(
+            pid = null, requiresGatewayTreeProof = false, gatewayTreeReceipt = null,
+        )
         true
     }
 
@@ -1675,7 +2634,7 @@ class ProcessManager(
             ))
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
             pb.environment().putAll(env)
-            chromiumPreWarmProcess = pb.start()
+            chromiumPreWarmProcess = prorootManager.startNativeProcess(pb)
             runCatching { chromiumPreWarmProcess?.outputStream?.close() }
             // stderr/stdout drain (pipe 버퍼 포화 방지)
             Thread {
@@ -1725,16 +2684,82 @@ class ProcessManager(
         }
     }
 
-    fun stop(): ProcessStopResult = synchronized(stopLock) {
+    fun stop(survivorMetadata: GatewaySurvivorMetadata? = null): ProcessStopResult {
+        registerServiceStopRequest()
+        return stopWithEngineRecoveryOwner(survivorMetadata, recoveryOwner = null)
+    }
+
+    private fun stopWithEngineRecoveryOwner(
+        survivorMetadata: GatewaySurvivorMetadata?,
+        recoveryOwner: ScopedEngineRecovery?,
+    ): ProcessStopResult = synchronized(stopLock) {
+        val recoveryWriter = synchronized(startupAttemptLock) {
+            scopedEngineRecovery?.takeUnless { it === recoveryOwner }
+        }
+        if (recoveryWriter != null) {
+            val commandsStopped = recoveryWriter.commands.cancelCommand()
+            if (!commandsStopped || !recoveryWriter.commands.awaitQuiescent(2_000L)) {
+                synchronized(startupAttemptLock) {
+                    gatewayAttemptSnapshot = gatewayAttemptSnapshot.copy(status = GatewayStatus.ERROR)
+                    _gatewayState.value = _gatewayState.value.copy(
+                        status = GatewayStatus.ERROR,
+                        errorMessage = "Engine recovery writer termination could not be confirmed.",
+                    )
+                }
+                return@synchronized ProcessStopResult.TERMINATION_UNCONFIRMED
+            }
+            synchronized(startupAttemptLock) {
+                if (scopedEngineRecovery === recoveryWriter) scopedEngineRecovery = null
+            }
+        }
         val stopClaim = synchronized(startupAttemptLock) {
-            val pendingSurvivor = startupWriter?.pendingSurvivor
-            val currentState = _gatewayState.value.let { state ->
-                state.copy(pid = state.pid ?: pendingSurvivor?.pid?.takeIf { it > 0 })
+            var pendingSurvivor = startupWriter?.pendingSurvivor ?: survivorMetadata?.takeIf {
+                process == null && _gatewayState.value.pid == null &&
+                    !_gatewayState.value.requiresGatewayTreeProof && _gatewayState.value.gatewayTreeReceipt == null
+            }
+            var currentState = _gatewayState.value.let { state ->
+                state.copy(
+                    pid = state.pid ?: pendingSurvivor?.pid?.takeIf { it > 0 },
+                    requiresGatewayTreeProof = state.requiresGatewayTreeProof ||
+                        pendingSurvivor?.let { it.requiresGatewayTreeProof || it.gatewayTreeReceipt != null } == true,
+                    gatewayTreeReceipt = state.gatewayTreeReceipt ?: pendingSurvivor?.gatewayTreeReceipt,
+                )
             }
             val managedProcess = process
+            var ownershipUnconfirmed = false
+            if (gatewayOwnership == null) {
+                try {
+                    gatewayOwnership = if (currentState.requiresGatewayTreeProof || currentState.gatewayTreeReceipt != null) {
+                        val receipt = checkNotNull(currentState.gatewayTreeReceipt)
+                        if (prorootManager.validateRequiredGatewayProcess(currentState.pid ?: 0, receipt)) {
+                            lastReleasedGatewayTreeReceipt = receipt
+                            pendingSurvivor = null
+                            startTime = 0L
+                            gatewayAttemptSnapshot = gatewayAttemptSnapshot.copy(runningAttempt = null)
+                            currentState = currentState.copy(
+                                pid = null, requiresGatewayTreeProof = false, gatewayTreeReceipt = null,
+                            )
+                            null
+                        } else {
+                            prorootManager.recoverRequiredGatewayProcess(checkNotNull(currentState.pid), receipt)
+                        }
+                    } else {
+                        currentState.pid?.let { prorootManager.recoverGatewayProcess(it) }
+                    }
+                } catch (_: Exception) {
+                    ownershipUnconfirmed = true
+                }
+            }
+            if (currentState.requiresGatewayTreeProof || currentState.gatewayTreeReceipt != null) {
+                ownershipUnconfirmed = ownershipUnconfirmed || gatewayOwnership == null ||
+                    gatewayOwnership?.receipt?.name != currentState.gatewayTreeReceipt
+            }
             val runningAttempt = gatewayAttemptSnapshot.runningAttempt
                 ?: startupWriter
-                    ?.takeIf { managedProcess != null || currentState.pid != null }
+                    ?.takeIf { managedProcess != null ||
+                        (currentState.pid != null && !currentState.requiresGatewayTreeProof) ||
+                        pendingSurvivor?.runtime != null
+                    }
                     ?.let { attempt ->
                         RunningAttempt(
                             generation = attempt.generation,
@@ -1744,11 +2769,14 @@ class ProcessManager(
                                 ?: pendingSurvivor?.launchedAtEpochMs,
                         )
                     }
+                ?: pendingSurvivor?.let { metadata ->
+                    metadata.runtime?.let { RunningAttempt(startupAttemptGeneration, it, metadata.launchedAtEpochMs) }
+                }
             val alreadyStopped =
                 gatewayAttemptSnapshot.status == GatewayStatus.STOPPED &&
                     managedProcess == null &&
                     startupWriter == null &&
-                    currentState.pid == null
+                    currentState.pid == null && !currentState.requiresGatewayTreeProof && currentState.gatewayTreeReceipt == null
             startupWriter?.commands?.invalidate()
             startupAttemptGeneration += 1
             gatewayAttemptSnapshot = GatewayAttemptSnapshot(
@@ -1761,6 +2789,8 @@ class ProcessManager(
             StopClaim(
                 state = currentState,
                 process = managedProcess,
+                ownership = gatewayOwnership,
+                ownershipUnconfirmed = ownershipUnconfirmed,
                 runningAttempt = runningAttempt,
                 alreadyStopped = alreadyStopped,
                 startupWriter = startupWriter,
@@ -1787,50 +2817,76 @@ class ProcessManager(
             false
         }
         if (previousCommandsStopped) stopPreWarmedChromium()
+        val previousTree = if (stopClaim.ownership == null && !currentState.requiresGatewayTreeProof &&
+            currentState.gatewayTreeReceipt == null
+        ) LegacyGatewayTree.capture(pidFromState) else null
+        var claimRetired = false
+        fun retireClaim(): Boolean = try {
+            val receipt = currentState.gatewayTreeReceipt ?: stopClaim.ownership?.receipt?.name
+            val pid = pidFromState ?: stopClaim.ownership?.pid
+            receipt != null && pid != null && (if (stopClaim.ownership != null) {
+                prorootManager.retireAbandonedGatewayProcess(pid, receipt)
+            } else {
+                prorootManager.retireRequiredGatewayProcess(pid, receipt)
+            }).also {
+                if (it) {
+                    claimRetired = true
+                    lastReleasedGatewayTreeReceipt = receipt
+                    stopClaim.ownership?.closeInspection()
+                }
+            }
+        } catch (failure: Exception) {
+            addLog("[andClaw] Gateway ownership retirement remains unconfirmed: ${failure.message}")
+            false
+        }
         val terminationConfirmed = when {
             !previousCommandsStopped -> false
+            stopClaim.ownershipUnconfirmed -> retireClaim()
             alreadyStopped -> true
+            stopClaim.ownership != null -> stopClaim.ownership.terminate() || retireClaim()
+            managedProcess == null && pidFromState != null &&
+                !currentState.requiresGatewayTreeProof && currentState.gatewayTreeReceipt == null &&
+                isKnownPidAbsent(pidFromState) && GatewayPortProbe.probe(GATEWAY_PORT) == PortOccupancy.FREE -> true
             managedProcess != null -> {
+                // Older unsupervised launches can still receive graceful
+                // shutdown, but launcher death alone cannot prove their tree.
+                val requested = requestPriorGatewayStop(runningAttempt?.runtime ?: ExecutionRuntime.PROROOT)
                 terminateProcessGracefully(
                     process = managedProcess,
                     gracefulTimeoutMs = GATEWAY_GRACEFUL_STOP_TIMEOUT_MS,
                     forceTimeoutMs = GATEWAY_FORCE_STOP_TIMEOUT_MS,
                 )
+                requested && previousTree?.awaitExit(
+                    GATEWAY_GRACEFUL_STOP_TIMEOUT_MS + GATEWAY_FORCE_STOP_TIMEOUT_MS,
+                ) == true
             }
-            pidFromState != null && pidFromState > 0 && File("/proc/$pidFromState").exists() -> {
-                android.os.Process.sendSignal(pidFromState, SIGTERM)
-                if (waitForPidExit(pidFromState, GATEWAY_GRACEFUL_STOP_TIMEOUT_MS)) {
-                    true
-                } else {
-                    android.os.Process.killProcess(pidFromState)
-                    waitForPidExit(pidFromState, GATEWAY_FORCE_STOP_TIMEOUT_MS)
-                }
+            pidFromState != null -> {
+                // The SDK retains its own verified PID/namespace guards. App
+                // success additionally requires every observed old descendant.
+                val requested = requestPriorGatewayStop(runningAttempt?.runtime ?: ExecutionRuntime.PROROOT)
+                requested && previousTree?.awaitExit(
+                    GATEWAY_GRACEFUL_STOP_TIMEOUT_MS + GATEWAY_FORCE_STOP_TIMEOUT_MS,
+                ) == true
             }
             else -> {
-                stopSupervisedGatewayIfRunning()
-                if (waitForPortReleaseGracefully(GATEWAY_PORT, GATEWAY_GRACEFUL_STOP_TIMEOUT_MS)) {
-                    true
-                } else {
-                    killProcessesHoldingPort(GATEWAY_PORT)
-                    waitForPortReleaseGracefully(GATEWAY_PORT, GATEWAY_FORCE_STOP_TIMEOUT_MS)
-                }
+                beforeGatewayLaunch &&
+                    waitForPortReleaseGracefully(GATEWAY_PORT, GATEWAY_GRACEFUL_STOP_TIMEOUT_MS)
             }
-        }
+        } && waitForPortReleaseGracefully(GATEWAY_PORT, GATEWAY_FORCE_STOP_TIMEOUT_MS)
         startupJob?.cancel()
         val startupWriterStopped = previousCommandsStopped &&
             (stopClaim.startupWriter?.commands?.awaitQuiescent(2_000L) ?: true)
 
 
         val result = synchronized(startupAttemptLock) {
-            val managedProcessDeathConfirmed =
-                managedProcess != null &&
-                    !managedProcess.isAlive &&
-                    (process === managedProcess || process == null)
             if (
                 startupWriterStopped &&
-                (terminationConfirmed || managedProcessDeathConfirmed) &&
-                (process === managedProcess || process == null)
+                terminationConfirmed &&
+                (process === managedProcess || process == null) &&
+                (claimRetired || stopClaim.ownership?.release() != false || retireClaim())
             ) {
+                stopClaim.ownership?.let { lastReleasedGatewayTreeReceipt = it.receipt.name }
+                gatewayOwnership = null
                 process = null
                 startTime = 0L
                 if (startupWriter === stopClaim.startupWriter) startupWriter = null
@@ -1900,7 +2956,7 @@ class ProcessManager(
         runtimeOverride: ExecutionRuntime? = null,
     ): Boolean {
         val runtimeSnapshot = runtimeOverride ?: prorootManager.selectedRuntime
-        if (!stop().terminationConfirmed) {
+        if (!stop(survivorMetadata).terminationConfirmed) {
             return false
         }
         start(
@@ -1922,7 +2978,7 @@ class ProcessManager(
             memorySearchEnabled = memorySearchEnabled,
             memorySearchProvider = memorySearchProvider,
             memorySearchApiKey = memorySearchApiKey,
-            survivorMetadata = survivorMetadata,
+            survivorMetadata = null,
             probePhase = probePhase,
             runtimeOverride = runtimeSnapshot,
         )
@@ -2621,9 +3677,17 @@ class ProcessManager(
         }
     }
 
+    private val privateOpenClawDirectories by lazy {
+        val state = File(prorootManager.rootfsDir, "root/.openclaw")
+        setOf(
+            state,
+            File(state, "credentials/auth-profiles/.andclaw-retired"),
+            File(state, "logs/andclaw-ownership"),
+        )
+    }
+
     private fun ensureOpenClawDirectoryPermissions() {
         val openClawDir = File(prorootManager.rootfsDir, "root/.openclaw")
-        if (!openClawDir.exists() || !openClawDir.isDirectory) return
         val repaired = normalizeDirectoryPermissions(openClawDir)
         if (repaired > 0) {
             addLog("[andClaw] Repaired OpenClaw directory permissions ($repaired dirs)")
@@ -2631,17 +3695,31 @@ class ProcessManager(
     }
 
     private fun normalizeDirectoryPermissions(dir: File): Int {
-        if (!dir.exists() || !dir.isDirectory) return 0
-        val neededRepair = !dir.canRead() || !dir.canWrite() || !dir.canExecute()
-        dir.setReadable(true, false)
-        dir.setWritable(true, true)
-        dir.setExecutable(true, false)
-        val repairedSelf = if (neededRepair) 1 else 0
-        val repairedChildren = dir.listFiles()
-            ?.filter { it.isDirectory }
-            ?.sumOf { normalizeDirectoryPermissions(it) }
-            ?: 0
-        return repairedSelf + repairedChildren
+        val path = dir.toPath()
+        val mode = try {
+            Files.getAttribute(path, "unix:mode", LinkOption.NOFOLLOW_LINKS) as Int
+        } catch (_: NoSuchFileException) {
+            return 0
+        }
+        if ((mode and OsConstants.S_IFMT) != OsConstants.S_IFDIR) return 0
+        val permissions = mode and 0xFFF
+        val desired = if (dir in privateOpenClawDirectories) {
+            OsConstants.S_IRWXU
+        } else {
+            permissions or OsConstants.S_IRWXU
+        }
+        var repaired = 0
+        if (permissions != desired) {
+            // Nofollow chmod opens the directory and cannot restore missing owner read access.
+            // The lstat/type check above excludes symlink entries from this config-locked walk.
+            Files.setAttribute(path, "unix:mode", desired)
+            repaired++
+        }
+        val children = dir.listFiles() ?: return repaired
+        for (child in children) {
+            repaired += normalizeDirectoryPermissions(child)
+        }
+        return repaired
     }
 
     /**
@@ -2836,183 +3914,59 @@ class ProcessManager(
         return changed
     }
 
-    /**
-     * 이전 세션에서 남은 좀비 게이트웨이 프로세스를 찾아서 죽인다.
-     * 앱 재설치/강제종료 시 proot 프로세스가 남아 포트를 점유할 수 있다.
-     */
-    private fun killOrphanGatewayProcesses() {
-        var killedCount = 0
-        val protectedSupervisors = prorootManager.awaitPreviousStartupCommands()
-
-        try {
-            val ps = ProcessBuilder("ps", "-ef").start()
-            val lines = ps.inputStream.bufferedReader().readLines()
-            ps.waitFor()
-
-            for (line in lines) {
-                if (line.contains("openclaw") || line.contains("libproroot.so")) {
-                    // PID 추출 (ps -ef 형식: UID PID PPID ...)
-                    val parts = line.trim().split("\\s+".toRegex())
-                    val pid = parts.getOrNull(1)?.toIntOrNull() ?: continue
-                    if (pid == android.os.Process.myPid()) continue
-                    if (pid in protectedSupervisors) continue
-                    val argv = StartupCommandRecovery.readCommandLine(File("/proc/$pid"))
-                    // No proof may be destroyed by legacy process-name cleanup.
-                    // Inaccessible cmdline is not permission to kill a reaper.
-                    if (argv == null || StartupCommandRecovery.isSupervisorCommand(argv)) continue
-                    try {
-                        android.os.Process.killProcess(pid)
-                        addLog("[andClaw] Killing orphan process: PID $pid")
-                        killedCount++
-                    } catch (_: Exception) {
-                        // 권한 없는 프로세스는 무시
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            addLog("[andClaw] Process cleanup error (ignored): ${e.message}")
-        }
-
-        killedCount += killProcessesHoldingPort(GATEWAY_PORT)
-
-        if (killedCount > 0) {
-            // 포트 해제 대기
-            Thread.sleep(500)
-        }
-
-        if (!waitForPortRelease(GATEWAY_PORT, timeoutMs = 2_500L)) {
-            throw IllegalStateException("Gateway port $GATEWAY_PORT release could not be confirmed after cleanup.")
-        }
+    private fun isKnownPidAbsent(pid: Int): Boolean = try {
+        android.system.Os.lstat("/proc/$pid")
+        false
+    } catch (failure: android.system.ErrnoException) {
+        failure.errno == android.system.OsConstants.ENOENT
+    } catch (_: Exception) {
+        false
     }
 
-    private fun stopSupervisedGatewayIfRunning(startupLifetime: StartupCommandLifetime? = null) {
+    private fun requestPriorGatewayStop(
+        runtime: ExecutionRuntime,
+        startupLifetime: StartupCommandLifetime? = null,
+    ): Boolean {
+        var script: File? = null
         try {
+            val root = File(prorootManager.rootfsDir, "root")
+            check(root.isDirectory || root.mkdirs())
+            script = File.createTempFile(".andclaw-prior-gateway-stop-", ".mjs", root)
+            script.writeText(buildOpenClawPriorGatewayStopScript())
             val result = prorootManager.executeWithResult(
-                command =
-                    "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
-                        "openclaw gateway stop --force",
+                command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
+                    "${ProrootManager.OPENCLAW_NODE_BIN} '/root/${script.name}' 2>&1",
                 timeoutMs = 15_000L,
-                startupLifetime = startupLifetime,
+                extraEnv = buildOpenClawStartupMaintenanceEnv(),
+                runtime = runtime,
+                captureViaTempFile = true,
+                returnFailureDiagnostics = true,
+                startupLifetime = startupLifetime ?: StartupCommandLifetime(),
             )
             startupLifetime?.ensureActive()
-            when {
-                result == null ->
-                    addLog("[andClaw] Supervised gateway stop request could not be started; continuing fallback cleanup")
-                result.timedOut ->
-                    addLog("[andClaw] Supervised gateway stop request timed out; continuing fallback cleanup")
-                result.exitCode == 0 ->
-                    addLog("[andClaw] Requested existing supervised gateway stop")
-                else ->
-                    addLog(
-                        "[andClaw] Supervised gateway stop request failed " +
-                            "(exit code ${result.exitCode}); continuing fallback cleanup",
-                    )
-            }
+            val requested = result != null && !result.timedOut && result.exitCode == 0 &&
+                result.output.contains("[andClaw] Prior Gateway lifecycle stop request completed.")
+            addLog(if (requested) "[andClaw] Prior Gateway lifecycle stop request completed."
+                else "[andClaw] Prior Gateway lifecycle stop request was not confirmed.")
+            return requested
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (unconfirmed: StartupCommandTerminationException) {
-            throw unconfirmed
+            if (startupLifetime != null) throw unconfirmed
+            addLog("[andClaw] Prior Gateway stop command tree termination was not confirmed.")
+            return false
         } catch (_: Exception) {
-            addLog("[andClaw] Supervised gateway stop request failed; continuing fallback cleanup")
+            addLog("[andClaw] Prior Gateway lifecycle stop request failed.")
+            return false
+        } finally {
+            script?.delete()
         }
-    }
-
-    private fun killProcessesHoldingPort(port: Int): Int {
-        return try {
-            val myUid = android.os.Process.myUid()
-            val myPid = android.os.Process.myPid()
-            val socketInodes = findListeningSocketInodes(port)
-            if (socketInodes.isEmpty()) return 0
-
-            val targetPids = findPidsHoldingSocketInodes(socketInodes, myUid)
-                .filter { it != myPid }
-
-            var killed = 0
-            for (pid in targetPids) {
-                try {
-                    android.os.Process.killProcess(pid)
-                    addLog("[andClaw] Killed process holding port $port: PID $pid")
-                    killed++
-                } catch (_: Exception) {
-                    // 권한 없는 프로세스는 무시
-                }
-            }
-
-            killed
-        } catch (e: Exception) {
-            addLog("[andClaw] Port cleanup error (ignored): ${e.message}")
-            0
-        }
-    }
-
-    private fun findListeningSocketInodes(port: Int): Set<String> {
-        return buildSet {
-            listOf("/proc/net/tcp", "/proc/net/tcp6").forEach { path ->
-                val content = runCatching { File(path).readText() }.getOrNull() ?: return@forEach
-                addAll(parseListeningSocketInodes(content, port))
-            }
-        }
-    }
-
-    private fun findPidsHoldingSocketInodes(socketInodes: Set<String>, uid: Int): Set<Int> {
-        if (socketInodes.isEmpty()) return emptySet()
-
-        return buildSet {
-            val procDir = File("/proc")
-            val pidDirs = procDir.listFiles() ?: return@buildSet
-            for (pidDir in pidDirs) {
-                val pid = pidDir.name.toIntOrNull() ?: continue
-                if (!isSameUidProcess(pid, uid)) continue
-
-                val fdDir = File(pidDir, "fd")
-                val fdEntries = fdDir.listFiles() ?: continue
-                for (fdEntry in fdEntries) {
-                    val target = runCatching { android.system.Os.readlink(fdEntry.absolutePath) }.getOrNull() ?: continue
-                    val inode = extractSocketInode(target) ?: continue
-                    if (inode in socketInodes) {
-                        add(pid)
-                        break
-                    }
-                }
-            }
-        }
-    }
-
-    private fun isSameUidProcess(pid: Int, uid: Int): Boolean {
-        return runCatching {
-            val statusFile = File("/proc/$pid/status")
-            if (!statusFile.exists()) return false
-            val uidLine = statusFile.useLines { lines ->
-                lines.firstOrNull { it.startsWith("Uid:") }
-            } ?: return false
-            val processUid = uidLine.split("\\s+".toRegex()).getOrNull(1)?.toIntOrNull() ?: return false
-            processUid == uid
-        }.getOrDefault(false)
-    }
-
-    private fun waitForPidExit(pid: Int, timeoutMs: Long): Boolean {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (SystemClock.elapsedRealtime() < deadline) {
-            if (!File("/proc/$pid").exists()) return true
-            Thread.sleep(50)
-        }
-        return !File("/proc/$pid").exists()
     }
 
     private fun waitForPortReleaseGracefully(port: Int, timeoutMs: Long): Boolean {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (SystemClock.elapsedRealtime() < deadline) {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        while (System.nanoTime() < deadline) {
             if (GatewayPortProbe.probe(port) == PortOccupancy.FREE) return true
-            Thread.sleep(200)
-        }
-        return GatewayPortProbe.probe(port) == PortOccupancy.FREE
-    }
-
-    private fun waitForPortRelease(port: Int, timeoutMs: Long): Boolean {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (SystemClock.elapsedRealtime() < deadline) {
-            if (GatewayPortProbe.probe(port) == PortOccupancy.FREE) return true
-            killProcessesHoldingPort(port)
             Thread.sleep(200)
         }
         return GatewayPortProbe.probe(port) == PortOccupancy.FREE
@@ -4190,17 +5144,27 @@ class ProcessManager(
         )
         try {
             script.writeText(buildOpenClawGatewayLockRecoveryScript(proof))
+            val fingerprints = runCatching { prorootManager.gatewayLockRuntimeFingerprint() }.getOrNull()
+            addLog("[andClaw] Gateway ownership runtime fingerprints: ${fingerprints ?: "unavailable"}")
             val result = prorootManager.executeWithResult(
                 command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
                     "${ProrootManager.OPENCLAW_NODE_BIN} '/root/${script.name}' 2>&1",
                 timeoutMs = 15_000L,
-                extraEnv = buildOpenClawStartupMaintenanceEnv(),
+                extraEnv = buildOpenClawStartupMaintenanceEnv() + mapOf(
+                    "PROROOT_UNLINK_DIAGNOSTICS" to "1",
+                    "PROROOT_LOG_APPEND" to ProrootGatewayLog.hostFile(rootfsDir).absolutePath,
+                ),
                 captureViaTempFile = true,
                 runtime = runtime,
                 returnFailureDiagnostics = true,
                 startupLifetime = startupLifetime,
             )
             startupLifetime?.ensureActive()
+            result?.output?.let { output ->
+                projectNativeUnlinkRefusalRows(output).forEach { row ->
+                    addLog("[andClaw] Gateway ownership native refusal: $row")
+                }
+            }
             if (result == null || result.timedOut || result.exitCode != 0) {
                 val exit = result?.exitCode?.toString() ?: "unavailable"
                 val detail = result?.output?.takeLast(4_000)?.trim()
@@ -4232,17 +5196,32 @@ class ProcessManager(
         )
         try {
             script.writeText(buildOpenClawLegacyOAuthSidecarMigrationScript())
+            val preflightEnv = if (runtime == ExecutionRuntime.PROROOT) {
+                val fingerprints = runCatching { prorootManager.gatewayLockRuntimeFingerprint() }.getOrNull()
+                addLog("[andClaw] OAuth preservation runtime fingerprints: ${fingerprints ?: "unavailable"}")
+                maintenanceEnv + mapOf(
+                    "PROROOT_UNLINK_DIAGNOSTICS" to "1",
+                    "PROROOT_LOG_APPEND" to ProrootGatewayLog.hostFile(prorootManager.rootfsDir).absolutePath,
+                )
+            } else {
+                maintenanceEnv
+            }
             val result = prorootManager.executeWithResult(
                 command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
                     "${ProrootManager.OPENCLAW_NODE_BIN} '/root/${script.name}' 2>&1",
-                timeoutMs = OPENCLAW_STARTUP_MAINTENANCE_TIMEOUT_MS,
-                extraEnv = maintenanceEnv,
+                timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
+                extraEnv = preflightEnv,
                 captureViaTempFile = true,
                 runtime = runtime,
                 returnFailureDiagnostics = true,
                 startupLifetime = startupLifetime,
             )
             startupLifetime?.ensureActive()
+            result?.output?.let { output ->
+                projectNativeUnlinkRefusalRows(output).forEach { row ->
+                    addLog("[andClaw] OAuth preservation native refusal: $row")
+                }
+            }
             result?.output
                 ?.lineSequence()
                 ?.map { it.trim() }
@@ -4280,7 +5259,7 @@ class ProcessManager(
             "$OPENCLAW_EXEC_APPROVALS_MIGRATION_SCRIPT_GUEST_PATH 2>&1"
         val result = prorootManager.executeWithResult(
             command = command,
-            timeoutMs = OPENCLAW_STARTUP_MAINTENANCE_TIMEOUT_MS,
+            timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
             extraEnv = maintenanceEnv,
             captureViaTempFile = true,
             runtime = runtime,
@@ -4322,7 +5301,7 @@ class ProcessManager(
             "$OPENCLAW_TRANSCRIPT_ARCHIVE_RECOVERY_SCRIPT_GUEST_PATH 2>&1"
         val result = prorootManager.executeWithResult(
             command = command,
-            timeoutMs = OPENCLAW_STARTUP_MAINTENANCE_TIMEOUT_MS,
+            timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
             extraEnv = maintenanceEnv,
             captureViaTempFile = true,
             runtime = runtime,
@@ -4406,7 +5385,7 @@ class ProcessManager(
             val result = prorootManager.executeWithResult(
                 command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
                     "${ProrootManager.OPENCLAW_NODE_BIN} '/root/${script.name}' 2>&1",
-                timeoutMs = OPENCLAW_STARTUP_MAINTENANCE_TIMEOUT_MS,
+                timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
                 extraEnv = buildOpenClawStartupMaintenanceEnv(),
                 captureViaTempFile = true,
                 runtime = runtime,
@@ -4433,6 +5412,10 @@ class ProcessManager(
         startupLifetime: StartupCommandLifetime? = null,
     ) {
         startupLifetime?.ensureActive()
+        val reclaimedNativeLogBytes = ProrootGatewayLog.reclaim(prorootManager.rootfsDir)
+        if (reclaimedNativeLogBytes > 0) {
+            addLog("[andClaw] Reclaimed oversized native Gateway log in place ($reclaimedNativeLogBytes bytes).")
+        }
         val installedVersion = checkNotNull(readInstalledOpenClawVersion()) {
             "Cannot determine the installed OpenClaw version before startup maintenance."
         }
@@ -4498,7 +5481,7 @@ class ProcessManager(
             "openclaw doctor --fix --non-interactive --no-workspace-suggestions 2>&1"
         val result = prorootManager.executeWithResult(
             command = command,
-            timeoutMs = OPENCLAW_STARTUP_MAINTENANCE_TIMEOUT_MS,
+            timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
             extraEnv = maintenanceEnv,
             captureViaTempFile = true,
             runtime = runtime,
@@ -5036,28 +6019,16 @@ class ProcessManager(
             }
             return
         }
-
-        if (
-            lineLower.contains("listening on") &&
-            lineLower.contains("18789") &&
-            !lineLower.contains("already listening")
-        ) {
-            gatewayUsesTls = lineLower.contains("wss://")
-            // 서버 포트가 열렸지만 아직 startup 작업 진행 중 — STARTING 유지.
-            // gateway ready 로그가 나오면 RUNNING으로 전환.
-            addLog("[andClaw] Gateway port open, waiting for full startup...")
+        val listenerBound = lineLower.contains("[gateway]") &&
+            (lineLower.contains("http server listening") ||
+                lineLower.contains("listening on") && lineLower.contains("18789") &&
+                !lineLower.contains("already listening"))
+        if (listenerBound) {
+            attempt.listenerBound.complete(Unit)
+            addLog("[andClaw] Gateway port open, waiting for readiness...")
             startPairingObserver()
         }
 
-        if (lineLower.contains("[gateway]") && lineLower.contains("http server listening")) {
-            startPairingObserver()
-        }
-
-        // OpenClaw가 startup sidecar 준비까지 끝냈다고 알리면 startup 완전 완료.
-        if (GATEWAY_READY_LOG_PATTERN.containsMatchIn(lineLower)) {
-            if (!publishRunningAttempt(attempt)) return
-            addLog("[andClaw] Gateway is ready!")
-        }
     }
 
     private fun parseDiscordGuildAllowlist(raw: String): List<String> {
@@ -5306,14 +6277,4 @@ class ProcessManager(
 
     private fun escapeSingleQuotedShell(value: String): String = value.replace("'", "'\"'\"'")
 
-    @Suppress("deprecation")
-    private fun getProcessId(process: Process?): Int? {
-        return try {
-            val field = process?.javaClass?.getDeclaredField("pid")
-            field?.isAccessible = true
-            field?.getInt(process)
-        } catch (_: Exception) {
-            null
-        }
-    }
 }

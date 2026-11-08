@@ -43,7 +43,147 @@ class ProrootManager(
 
     internal fun awaitPreviousStartupCommands(): Set<Int> = StartupCommandRecovery(
         startupCommandReceiptDirectory(), android.os.Process.myUid(), startupCommandBootId,
+        nativeLauncher = prorootBinaryPath,
+        legacyProver = ::retireLegacyStartupReceipt,
     ).awaitQuiescent()
+
+    internal fun launchGatewayProcess(builder: ProcessBuilder): GatewayProcessOwnership =
+        GatewayProcessOwnership.launch(builder, prorootBinaryPath, context.filesDir)
+
+    internal fun startNativeProcess(builder: ProcessBuilder): Process =
+        NativeLaunchAdmission.start(builder, context.filesDir)
+
+    private fun requireExclusiveAppUid() {
+        val packages = context.packageManager.getPackagesForUid(Os.getuid())
+        if (packages == null || packages.size != 1 || packages[0] != context.packageName) {
+            throw StartupCommandTerminationException("Native writer proof requires an exclusive application UID.")
+        }
+    }
+
+    private fun retireLegacyStartupReceipt(
+        receipt: File,
+        identity: android.system.StructStat,
+        directory: android.system.StructStat,
+    ): Boolean {
+        requireExclusiveAppUid()
+        val status = NativeLaunchAdmission.runWorker(
+            context.filesDir, prorootBinaryPath, NativeStartupBridge.LEGACY_RECEIPT,
+            listOf(
+                receipt.absolutePath,
+                java.lang.Long.toUnsignedString(identity.st_dev), java.lang.Long.toUnsignedString(identity.st_ino),
+                java.lang.Long.toUnsignedString(directory.st_dev), java.lang.Long.toUnsignedString(directory.st_ino),
+            ),
+        )
+        return when (status) {
+            0 -> true // Matching receipt retired under real kernel UID exclusion; no exit status invented.
+            75 -> false
+            else -> throw StartupCommandTerminationException("Legacy startup writer proof was refused (status=$status).")
+        }
+    }
+
+    internal fun migrateLegacyNativeMetadata(): Unit = NativeLaunchAdmission.withAdmission(context.filesDir) {
+        val root = rootfsDir.canonicalPath
+        val presence = NativeLaunchAdmission.runWorker(
+            context.filesDir, prorootBinaryPath, NativeStartupBridge.METADATA_PRESENCE, listOf(root),
+        )
+        if (presence == 0) return@withAdmission
+        if (presence != 76) throw StartupCommandTerminationException("Legacy native metadata presence was refused (status=$presence).")
+        requireExclusiveAppUid()
+        // runWorker probes capability syscalls in a child before opening any
+        // new PIDFD or arming a timer in this Java process.
+        val status = NativeLaunchAdmission.runWorker(
+            context.filesDir, prorootBinaryPath, NativeStartupBridge.METADATA_MIGRATION,
+            listOf(
+                root, shmDir.canonicalPath, context.dataDir.canonicalPath,
+                context.createDeviceProtectedStorageContext().dataDir.canonicalPath,
+            ),
+        )
+        if (status != 0) {
+            throw StartupCommandTerminationException("Legacy native metadata migration could not obtain writer exclusion (status=$status).")
+        }
+    }
+
+    internal fun recoverGatewayProcess(pid: Int): GatewayProcessOwnership? =
+        GatewayProcessOwnership.recover(pid, context.filesDir)
+
+    internal fun recoverRequiredGatewayProcess(pid: Int, receiptName: String): GatewayProcessOwnership =
+        GatewayProcessOwnership.recoverRequired(pid, receiptName, context.filesDir)
+
+    internal fun retireGatewayProcessFromPreviousBoot(receiptName: String): Boolean =
+        GatewayProcessOwnership.retirePreviousBoot(receiptName, context.filesDir)
+
+    internal fun isRequiredGatewayProcessLive(pid: Int, receiptName: String): Boolean {
+        val owned = recoverRequiredGatewayProcess(pid, receiptName)
+        return try {
+            owned.isLiveSupervisor()
+        } finally {
+            owned.closeInspection()
+        }
+    }
+
+    internal fun validateRequiredGatewayProcess(pid: Int, receiptName: String): Boolean =
+        NativeLaunchAdmission.withAdmission(context.filesDir) {
+            if (retireGatewayProcessFromPreviousBoot(receiptName)) return@withAdmission true
+            val owned = runCatching { recoverRequiredGatewayProcess(pid, receiptName) }.getOrNull()
+            if (owned != null) {
+                try {
+                    if (owned.terminationConfirmed()) {
+                        check(owned.release()) { "Gateway completion proof changed before release." }
+                        return@withAdmission true
+                    }
+                    if (owned.isLiveSupervisor()) return@withAdmission false
+                } finally {
+                    owned.closeInspection()
+                }
+            }
+            retireAbandonedGatewayProcess(pid, receiptName)
+        }
+
+    internal fun retireRequiredGatewayProcess(pid: Int, receiptName: String): Boolean =
+        NativeLaunchAdmission.withAdmission(context.filesDir) {
+            if (retireGatewayProcessFromPreviousBoot(receiptName)) return@withAdmission true
+            val owned = runCatching { recoverRequiredGatewayProcess(pid, receiptName) }.getOrNull()
+            if (owned != null) {
+                try {
+                    if (owned.terminate()) {
+                        check(owned.release()) { "Gateway completion proof changed before release." }
+                        return@withAdmission true
+                    }
+                } finally {
+                    owned.closeInspection()
+                }
+            }
+            retireAbandonedGatewayProcess(pid, receiptName)
+        }
+
+    internal fun retireAbandonedGatewayProcess(pid: Int, receiptName: String): Boolean =
+        NativeLaunchAdmission.withAdmission(context.filesDir) {
+            check(pid > 1 && StartupCommandRecovery.gatewayReceiptBootId(receiptName) == startupCommandBootId) {
+                "Required Gateway receipt reference is invalid."
+            }
+            requireExclusiveAppUid()
+            val directory = File(context.filesDir.canonicalFile, "gateway-process-receipts")
+            val identity = Os.lstat(directory.path)
+            check(OsConstants.S_ISDIR(identity.st_mode) && identity.st_uid == Os.getuid() &&
+                identity.st_mode and 0xfff == 0x1c0)
+            val status = NativeLaunchAdmission.runWorker(
+                context.filesDir, prorootBinaryPath, NativeStartupBridge.GATEWAY_RECEIPT,
+                listOf(
+                    File(directory, receiptName).absolutePath, pid.toString(),
+                    java.lang.Long.toUnsignedString(identity.st_dev),
+                    java.lang.Long.toUnsignedString(identity.st_ino),
+                ),
+            )
+            when (status) {
+                0 -> true // Exact claim retired under kernel exclusion; historical exit remains unknown.
+                75 -> false
+                else -> throw StartupCommandTerminationException("Gateway writer proof was refused (status=$status).")
+            }
+        }
+
+    internal fun cleanupPreviousGatewayProcesses() = NativeLaunchAdmission.withAdmission(context.filesDir) {
+        GatewayProcessOwnership.cleanupPrevious(context.filesDir, ::retireRequiredGatewayProcess)
+    }
 
     data class CommandResult(
         val exitCode: Int,
@@ -131,8 +271,8 @@ class ProrootManager(
         // Ubuntu 24.04 LTS arm64 base rootfs (bundled in assets)
         const val ROOTFS_ASSET = "rootfs.tar.gz.bin"
 
-        // Node.js 24 LTS arm64 linux (bundled in assets)
-        const val NODEJS_VERSION = "v24.22.1"
+        // Node.js 26 LTS arm64 linux (bundled in assets)
+        const val NODEJS_VERSION = "v26.13.0"
         const val NODEJS_ASSET = "node-arm64.tar.gz.bin"
         const val NODEJS_DIR_NAME = "node-$NODEJS_VERSION-linux-arm64"
 
@@ -742,6 +882,13 @@ class ProrootManager(
         }.getOrNull()
     }
 
+    /** File evidence only: these hashes do not identify the helper's mapped native code. */
+    internal fun gatewayLockRuntimeFingerprint(): String {
+        fun fingerprint(file: () -> File): String =
+            runCatching { file().sha256OrNull() }.getOrNull() ?: "unavailable"
+        return """{"v":1,"revision":"file-sha256-v1","evidence":"files-not-loaded-code","sourceSha256":"${fingerprint { File(nativeHookLibPath) }}","hostMirrorSha256":"${fingerprint { hookLibPath }}","guestMirrorSha256":"${fingerprint { guestHookLibHostPath }}"}"""
+    }
+
     // ── 명령어 구성 ──
 
     /** /dev/shm 에뮬레이션 디렉토리 (Chromium shared memory 용) */
@@ -946,7 +1093,7 @@ class ProrootManager(
             val cmd = buildProrootCommand(command, runtime)
             val pb = ProcessBuilder(cmd).redirectErrorStream(false)
             applyEnvironment(pb.environment(), runtime = runtime)
-            val process = pb.start()
+            val process = startNativeProcess(pb)
             val output = process.inputStream.bufferedReader().readText().trim()
             process.waitFor()
             output.ifBlank { null }
@@ -973,37 +1120,46 @@ class ProrootManager(
         var rawCmd: List<String>? = null
         var cmd: List<String>? = null
         var tempOutputFile: File? = null
+        var capturedOutput: InputStream? = null
         var receipt: File? = null
         var ownedCommand: SupervisedCommand? = null
         return try {
-            rawCmd = buildProrootCommand(command, runtime)
-            cmd = if (wrapInHostShell) buildHostShellWrappedCommand(rawCmd) else rawCmd
-            if (startupLifetime != null) {
-                startupLifetime.ensureActive()
-                receipt = File.createTempFile(
-                    "${StartupCommandRecovery.RECEIPT_PREFIX}$startupCommandBootId-", ".receipt",
-                    startupCommandReceiptDirectory(),
-                )
-                android.system.Os.chmod(receipt.absolutePath, 0x180) // 0600, native receipt contract
-                cmd = listOf(
-                    prorootBinaryPath, "--supervise-command",
-                    android.os.Process.myPid().toString(), receipt.absolutePath, "--",
-                ) + cmd
-            }
-            tempOutputFile = if (captureViaTempFile || startupLifetime != null) {
-                File.createTempFile("proroot-capture-", ".log", context.cacheDir)
-            } else null
-            val pb = ProcessBuilder(cmd)
-                .redirectErrorStream(true)
-                .redirectInput(devNull)
-            applyEnvironment(pb.environment(), extraEnv, runtime)
-            if (tempOutputFile != null) {
-                pb.redirectOutput(tempOutputFile)
-            }
-            android.util.Log.d("ProrootManager", "exec: cmd_size=${cmd.size} cmd=${cmd.map { "[$it]" }}")
-            android.util.Log.d("ProrootManager", "exec: PROROOT_LIB_PATH=${pb.environment()["PROROOT_LIB_PATH"]}")
-            val process = if (startupLifetime == null) pb.start() else {
-                startupLifetime.launch(pb, checkNotNull(receipt)).also { ownedCommand = it }.process
+            val initialCommand = buildProrootCommand(command, runtime)
+            rawCmd = initialCommand
+            val baseCommand = if (wrapInHostShell) buildHostShellWrappedCommand(initialCommand) else initialCommand
+            val process = NativeLaunchAdmission.withAdmission(context.filesDir) {
+                val launchCommand = if (startupLifetime != null) {
+                    startupLifetime.ensureActive()
+                    val created = File.createTempFile(
+                        "${StartupKernelLease.RECEIPT_PREFIX}$startupCommandBootId-", ".receipt",
+                        startupCommandReceiptDirectory(),
+                    )
+                    receipt = created
+                    android.system.Os.chmod(created.absolutePath, 0x180)
+                    listOf(
+                        prorootBinaryPath, "--supervise-command",
+                        android.os.Process.myPid().toString(), created.absolutePath, "--",
+                    ) + baseCommand
+                } else baseCommand
+                cmd = launchCommand
+                val capture = if (captureViaTempFile || startupLifetime != null) {
+                    File.createTempFile("proroot-capture-", ".log", context.cacheDir)
+                } else null
+                tempOutputFile = capture
+                // Pin output before launch; cache eviction may unlink its path.
+                capturedOutput = capture?.inputStream()
+                val pb = ProcessBuilder(launchCommand)
+                    .redirectErrorStream(true)
+                    .redirectInput(devNull)
+                applyEnvironment(pb.environment(), extraEnv, runtime)
+                if (capture != null) {
+                    pb.redirectOutput(ProcessBuilder.Redirect.appendTo(capture))
+                }
+                android.util.Log.d("ProrootManager", "exec: cmd_size=${launchCommand.size} cmd=${launchCommand.map { "[$it]" }}")
+                android.util.Log.d("ProrootManager", "exec: PROROOT_LIB_PATH=${pb.environment()["PROROOT_LIB_PATH"]}")
+                if (startupLifetime == null) startNativeProcess(pb) else {
+                    startupLifetime.launch(pb, checkNotNull(receipt), context.filesDir).also { ownedCommand = it }.process
+                }
             }
             runCatching { process.outputStream.close() }
 
@@ -1062,7 +1218,7 @@ class ProrootManager(
                         "Command termination could not be confirmed."
                     }
                 }
-                val output = readCommandOutput(tempOutputFile, process)
+                val output = readCommandOutput(capturedOutput, process)
                 if (completionObservedAtNanos != null) {
                     return CommandResult(
                         exitCode = 0,
@@ -1083,7 +1239,7 @@ class ProrootManager(
                 startupLifetime.ensureActive()
             }
 
-            val output = readCommandOutput(tempOutputFile, process)
+            val output = readCommandOutput(capturedOutput, process)
             android.util.Log.d("ProrootManager", "result: exit=${process.exitValue()}")
             output.lineSequence().forEach { line ->
                 android.util.Log.d("ProrootManager", "  out: $line")
@@ -1119,8 +1275,12 @@ class ProrootManager(
             val terminationUnconfirmed = owned != null && startupLifetime != null &&
                 !startupLifetime.release(owned) && !startupLifetime.terminateCommand()
             if (owned == null) receipt?.delete()
-            tempOutputFile?.delete()
-            if (terminationUnconfirmed) checkNotNull(startupLifetime).failTermination()
+            try {
+                capturedOutput?.close()
+            } finally {
+                tempOutputFile?.delete()
+                if (terminationUnconfirmed) checkNotNull(startupLifetime).failTermination()
+            }
         }
     }
 
@@ -1139,7 +1299,7 @@ class ProrootManager(
             applyEnvironment(pb.environment(), extraEnv, runtime)
             android.util.Log.d("ProrootManager", "exec(argv): cmd_size=${cmd.size} cmd=${cmd.map { "[$it]" }}")
             android.util.Log.d("ProrootManager", "exec(argv): PROROOT_LIB_PATH=${pb.environment()["PROROOT_LIB_PATH"]}")
-            val process = pb.start()
+            val process = startNativeProcess(pb)
             runCatching { process.outputStream.close() }
 
             val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
@@ -1194,17 +1354,10 @@ class ProrootManager(
     }
 
     private fun readCommandOutput(
-        tempOutputFile: File?,
+        capturedOutput: InputStream?,
         process: Process,
-    ): String {
-        val tempOutput = tempOutputFile
-            ?.takeIf { it.exists() }
-            ?.let { file -> runCatching { file.readText().trim() }.getOrNull() }
-        if (tempOutput != null) {
-            return tempOutput
-        }
-        return runCatching { process.inputStream.bufferedReader().readText().trim() }
-            .getOrElse { "outputReadFailure=${it.javaClass.name}: ${it.message ?: ""}" }
+    ): String = (capturedOutput ?: process.inputStream).bufferedReader().use {
+        it.readText().trim()
     }
 
     /**
@@ -1220,7 +1373,7 @@ class ProrootManager(
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
                 .redirectInput(devNull)
             applyEnvironment(pb.environment(), runtime = runtime)
-            val process = pb.start()
+            val process = startNativeProcess(pb)
             runCatching { process.outputStream.close() }
 
             val output = StringBuilder()
@@ -1256,7 +1409,7 @@ class ProrootManager(
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
                 .redirectInput(devNull)
             applyEnvironment(pb.environment())
-            val process = pb.start()
+            val process = startNativeProcess(pb)
             runCatching { process.outputStream.close() }
 
             val output = StringBuilder()

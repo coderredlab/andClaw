@@ -8,6 +8,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import com.coderred.andclaw.data.GATEWAY_STARTUP_PHASE_TIMEOUT_MS
 import com.coderred.andclaw.data.GatewayState
 import com.coderred.andclaw.data.GatewayStatus
 import com.coderred.andclaw.data.PreferencesManager
@@ -31,7 +32,7 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
         private const val MIN_DELAY_MS = 5_000L
         private const val HEALTH_PROBE_TIMEOUT_MS = 20_000L
         private const val RUNNING_UNHEALTHY_RECOVERY_THRESHOLD = 3
-        private const val STARTING_RECOVERY_GRACE_PERIOD_SECONDS = 300L
+        private const val STARTING_RECOVERY_GRACE_PERIOD_SECONDS = GATEWAY_STARTUP_PHASE_TIMEOUT_MS / 1_000L
         private const val PROOT_STARTING_RECOVERY_GRACE_PERIOD_SECONDS = 21_600L
         private val runningUnhealthyFailures = AtomicInteger(0)
 

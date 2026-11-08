@@ -336,6 +336,11 @@
     <string name="settings_ollama_host_address">主机地址</string>
     <string name="settings_ollama_docs_link">打开 Ollama 文档 →</string>
     <string name="settings_openclaw_update_action">更新 OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">重新安装 OpenClaw 引擎</string>
+    <string name="settings_openclaw_reinstall_confirmation">仅重新安装应用内置的 OpenClaw 引擎？\n\n账户、设置、对话和工作区文件将予以保留。安装期间网关将停止运行。</string>
+    <string name="openclaw_scoped_recovery_action">恢复失败的OpenClaw更新</string>
+    <string name="openclaw_scoped_recovery_confirm">在范围内修复并重试</string>
+    <string name="openclaw_scoped_recovery_confirmation">停止网关，并通过仅限本次、限定范围的修复重试更新？\n\n仅修复应用管理的引擎清理目录中的孤立硬链接元数据，且必须确认rootfs和应用私有/dev/shm绑定内没有仍然有效的别名。不会删除账户、设置、对话或工作区文件。\n\n无法保证保留已移出此范围的历史链接。发现有效别名、扫描不完整、并发更改或所有权不确定时，将停止修复。此授权仅适用于本次尝试。</string>
     <string name="settings_openclaw_update_running">正在更新 OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">有可用更新：%1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">已安装 OpenClaw：%1$s</string>

@@ -12,6 +12,7 @@ import com.coderred.andclaw.proroot.installer.TarInstallSpec
 import com.coderred.andclaw.proroot.installer.TarInstaller
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +26,11 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStreamReader
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.BasicFileAttributes
+import kotlin.coroutines.coroutineContext
 
 /**
  * 원클릭 환경 세팅을 관리하는 매니저.
@@ -35,7 +41,7 @@ import java.io.InputStreamReader
  * assets 구조:
  *   assets/
  *     rootfs.tar.gz.bin                     (~30MB)  Ubuntu 24.04 arm64 base
- *     node-arm64.tar.gz.bin                 (~25MB)  Node.js 24 arm64 linux
+ *     node-arm64.tar.gz.bin                 (~55MB)  Node.js 26 LTS arm64 linux
  *     system-tools-arm64.tar.gz.bin         (~80-100MB) git, curl, python3, 시스템 libs
  *     openclaw-arm64.tar.gz.bin             (~20-50MB) OpenClaw npm 패키지
  *     playwright-chromium-arm64.tar.gz.bin  (~150-180MB) Chromium headless_shell
@@ -140,9 +146,11 @@ class SetupManager(
             val rootfs = prorootManager.rootfsDir
             val oldMeta = File(rootfs, ".proot-meta")
             val newMeta = File(rootfs, ".proroot-meta")
-            if (oldMeta.exists() && !newMeta.exists()) {
-                log("Migrating .proot-meta → .proroot-meta")
-                oldMeta.renameTo(newMeta)
+            NativeLaunchAdmission.withAdmission(context.filesDir) {
+                if (oldMeta.exists() && !newMeta.exists()) {
+                    log("Migrating .proot-meta → .proroot-meta")
+                    oldMeta.renameTo(newMeta)
+                }
             }
 
             // ─── Step 2: rootfs 추출 (assets -> filesDir) ───
@@ -448,14 +456,7 @@ class SetupManager(
         log(">> Installing OpenClaw...")
         openclawVersionFile.delete()
 
-        // 기존 openclaw 디렉토리 삭제 (이전 번들의 잔존 파일 방지)
-        val openclawDir = File(prorootManager.rootfsDir, "usr/local/lib/node_modules/openclaw")
-        if (openclawDir.exists()) {
-            log("   Removing previous OpenClaw installation...")
-            openclawDir.deleteRecursively()
-        }
-        clearOpenClawRuntimeDepsCache()
-        clearBundledOpenClawPluginArtifacts()
+        clearOpenClawInstallation(runtime)
 
         updateStep(SetupStep.INSTALLING_OPENCLAW, 0.60f)
         log("   Extracting bundle...")
@@ -518,27 +519,29 @@ class SetupManager(
         )
     }
 
-    suspend fun runOpenClawManualSync() = withContext(Dispatchers.IO) {
+    suspend fun runOpenClawManualSync(
+        scopedRecovery: ProcessManager.ScopedEngineRecovery? = null,
+    ) = withContext(Dispatchers.IO) {
         updateStep(SetupStep.INSTALLING_OPENCLAW, 0.57f)
         updateBytes(0, 0)
         _state.value = _state.value.copy(isInProgress = true, error = null)
 
         try {
             val runtimeSnapshot = currentConfiguredRuntime()
+            if (scopedRecovery != null) {
+                scopedRecovery.requireActive(prorootManager)
+                check(runtimeSnapshot == ExecutionRuntime.PROROOT) {
+                    "Scoped orphan recovery requires the PRORoot runtime."
+                }
+            }
             if (!prorootManager.isRuntimeAvailable(runtimeSnapshot)) {
                 throw SetupException("Cannot find selected runtime (${runtimeSnapshot.storageValue}).")
             }
             prorootManager.prepareRuntime(runtimeSnapshot)
+            scopedRecovery?.requireActive(prorootManager)
             log(">> OpenClaw manual sync (full reinstall)...")
 
-            // 기존 openclaw 디렉토리 삭제 (이전 번들의 잔존 파일 방지)
-            val openclawDir = File(prorootManager.rootfsDir, "usr/local/lib/node_modules/openclaw")
-            if (openclawDir.exists()) {
-                log("   Removing previous OpenClaw installation...")
-                openclawDir.deleteRecursively()
-            }
-            clearOpenClawRuntimeDepsCache()
-            clearBundledOpenClawPluginArtifacts()
+            clearOpenClawInstallation(runtimeSnapshot, scopedRecovery)
 
             tarInstaller.install(
                 spec = TarInstallSpec(
@@ -548,6 +551,7 @@ class SetupManager(
                     permissionRootDir = prorootManager.rootfsDir,
                 ),
                 onProgress = { entries ->
+                    scopedRecovery?.requireActive(prorootManager)
                     if (entries % 1000 == 0) log("   Extracting... ($entries entries)")
                     val pct = (entries.toFloat() / 90000).coerceAtMost(1f)
                     updateProgressInRange(
@@ -556,15 +560,18 @@ class SetupManager(
                         rangeEnd = OPENCLAW_MANUAL_SYNC_PROGRESS_END,
                     )
                 },
-                onCopyProgress = { _, _ -> },
+                onCopyProgress = { _, _ -> scopedRecovery?.requireActive(prorootManager) },
             )
+            scopedRecovery?.requireActive(prorootManager)
 
             updateStep(SetupStep.VERIFYING, 0.95f)
             log("   Runtime prepared before OpenClaw verification")
             mergeBundledOpenClawPluginInstallRecords()
             ensureOpenClawExecutable(runtimeSnapshot)
+            scopedRecovery?.requireActive(prorootManager)
             saveVersion(openclawVersionFile)
             saveFingerprint(openclawFingerprintFile, ProrootManager.OPENCLAW_ASSET)
+            preferencesManager?.clearBundleUpdateFailure(getAppVersionCode())
             updateStep(SetupStep.COMPLETE, 1.0f)
             _state.value = _state.value.copy(isInProgress = false)
         } catch (error: Exception) {
@@ -590,30 +597,62 @@ class SetupManager(
         }
     }
 
-    internal fun clearOpenClawRuntimeDepsCache() {
-        val runtimeDepsDir = File(prorootManager.rootfsDir, "root/.openclaw/plugin-runtime-deps")
-        if (!runtimeDepsDir.exists()) return
-
-        val cleared = runCatching { runtimeDepsDir.deleteRecursively() && !runtimeDepsDir.exists() }
-            .getOrDefault(false)
-        if (cleared) {
-            log("   OpenClaw plugin runtime deps cache cleared")
-        } else {
-            log("   WARNING: Failed to clear OpenClaw plugin runtime deps cache")
+    internal suspend fun clearOpenClawInstallation(
+        runtime: ExecutionRuntime,
+        scopedRecovery: ProcessManager.ScopedEngineRecovery? = null,
+    ) {
+        scopedRecovery?.requireActive(prorootManager)
+        check(scopedRecovery == null || runtime == ExecutionRuntime.PROROOT) {
+            "Scoped orphan recovery requires the PRORoot runtime."
         }
-    }
-
-    internal fun clearBundledOpenClawPluginArtifacts() {
-        val bundledPluginsDir = File(prorootManager.rootfsDir, "root/.openclaw/andclaw-bundled-plugins")
-        if (!bundledPluginsDir.exists()) return
-
-        val cleared = runCatching { bundledPluginsDir.deleteRecursively() && !bundledPluginsDir.exists() }
-            .getOrDefault(false)
-        if (cleared) {
-            log("   andClaw-managed OpenClaw plugin artifacts cleared")
-        } else {
-            log("   WARNING: Failed to clear andClaw-managed OpenClaw plugin artifacts")
+        // Reconcile legacy native metadata under inherited kernel writer
+        // exclusion before any normal rm, even if engine paths are absent.
+        prorootManager.migrateLegacyNativeMetadata()
+        val rootfsDir = prorootManager.rootfsDir
+        var hasInstallation = false
+        for (path in OPENCLAW_CLEANUP_PATHS) {
+            try {
+                Files.readAttributes(
+                    File(rootfsDir, path).toPath(),
+                    BasicFileAttributes::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+            } catch (_: NoSuchFileException) {
+                continue
+            }
+            hasInstallation = true
         }
+        if (!hasInstallation) return
+
+        // Retire stopped plugin captures before their sources, through the runtime
+        // that owns emulated-hardlink metadata. Host File deletion bypasses it.
+        val lifetime = scopedRecovery?.commands ?: StartupCommandLifetime().apply {
+            bindJob(checkNotNull(coroutineContext[Job]))
+        }
+        val result = prorootManager.executeWithResult(
+            command = "rm -rf -- /root/.openclaw/tmp/plugin-captures && " +
+                "rm -rf -- /usr/local/lib/node_modules/openclaw " +
+                "/root/.openclaw/plugin-runtime-deps /root/.openclaw/andclaw-bundled-plugins",
+            extraEnv = if (scopedRecovery == null) emptyMap() else mapOf(
+                "PROROOT_SCOPED_ORPHAN_RECOVERY" to "rootfs-private-binds-v1",
+                "PROROOT_SCOPED_ORPHAN_BIND_ROOT" to prorootManager.shmDir.absolutePath,
+            ),
+            captureViaTempFile = true,
+            runtime = runtime,
+            returnFailureDiagnostics = true,
+            startupLifetime = lifetime,
+        ) ?: throw OpenClawCleanupException(
+            OpenClawCleanupFailure(runtime, exitCode = null, timedOut = false),
+            "Cannot clear the previous OpenClaw installation.",
+        )
+        lifetime.ensureActive()
+        if (result.timedOut || result.exitCode != 0) {
+            throw OpenClawCleanupException(
+                OpenClawCleanupFailure(runtime, result.exitCode, result.timedOut),
+                "Cannot clear the previous OpenClaw installation: ${result.output}",
+            )
+        }
+        log("   Previous OpenClaw installation and stopped plugin captures cleared")
     }
 
     internal fun mergeBundledOpenClawPluginInstallRecords() {
@@ -977,6 +1016,11 @@ class SetupManager(
                 }
 
                 if (nodeRepairRequired) {
+                    // Node must remain runnable when OpenClaw retries are deferred.
+                    if (!prorootManager.isSystemToolsInstalled || isToolsOutdated()) {
+                        onStepChanged?.invoke(SetupStep.INSTALLING_TOOLS)
+                        installSystemTools()
+                    }
                     android.util.Log.i(
                         "SetupManager",
                         "Node.js runtime refresh required before bundle update (app=$appVersion)",
@@ -1048,6 +1092,7 @@ class SetupManager(
                 outcome = BundleUpdateOutcome.FAILED,
                 failureType = failureType,
                 errorMessage = summary,
+                cleanupFailure = (error as? OpenClawCleanupException)?.failure,
                 failure = failure,
             )
         }
@@ -1213,6 +1258,13 @@ class SetupManager(
     }
 
     private fun classifyBundleUpdateFailure(error: Throwable): BundleUpdateFailureType {
+        if (error is OpenClawCleanupException) {
+            return when {
+                error.failure.timedOut -> BundleUpdateFailureType.TIMEOUT
+                error.failure.canRequestScopedRecovery -> BundleUpdateFailureType.MANAGED_CLEANUP
+                else -> BundleUpdateFailureType.IO_ERROR
+            }
+        }
         val message = (error.message ?: "").lowercase()
         return when {
             "timeout" in message -> BundleUpdateFailureType.TIMEOUT
@@ -1236,6 +1288,13 @@ class SetupManager(
     }
 
     private companion object {
+        private val OPENCLAW_CLEANUP_PATHS = arrayOf(
+            "root/.openclaw/tmp/plugin-captures",
+            "usr/local/lib/node_modules/openclaw",
+            "root/.openclaw/plugin-runtime-deps",
+            "root/.openclaw/andclaw-bundled-plugins",
+        )
+
         private const val OPENCLAW_VALIDATION_BASE_COMMAND =
             "openclaw --version >/dev/null 2>&1 || openclaw --help >/dev/null 2>&1"
         private const val OPENCLAW_INSTALL_PROGRESS_START = 0.60f
@@ -1386,7 +1445,7 @@ class SetupManager(
         val pb = ProcessBuilder(cmd).redirectErrorStream(true)
         pb.environment().putAll(env)
 
-        val process = pb.start()
+        val process = prorootManager.startNativeProcess(pb)
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             var line: String?
             while (reader.readLine().also { line = it } != null) {
@@ -1443,7 +1502,21 @@ class SetupManager(
 
 }
 
-class SetupException(message: String) : Exception(message)
+open class SetupException(message: String) : Exception(message)
+
+data class OpenClawCleanupFailure(
+    val runtime: ExecutionRuntime,
+    val exitCode: Int?,
+    val timedOut: Boolean,
+) {
+    val canRequestScopedRecovery: Boolean
+        get() = runtime == ExecutionRuntime.PROROOT && exitCode != null && exitCode > 0 && !timedOut
+}
+
+class OpenClawCleanupException(
+    val failure: OpenClawCleanupFailure,
+    message: String,
+) : SetupException(message)
 
 data class BundleUpdateFailureState(
     val failCountForCurrentVersion: Int,
@@ -1461,6 +1534,7 @@ enum class BundleUpdateFailureType {
     TIMEOUT,
     VERIFY_FAIL,
     IO_ERROR,
+    MANAGED_CLEANUP,
     UNKNOWN,
 }
 
@@ -1477,4 +1551,5 @@ data class BundleUpdateAttemptResult(
     val failureType: BundleUpdateFailureType? = null,
     val errorMessage: String? = null,
     val failure: BundleUpdateFailureState? = null,
+    val cleanupFailure: OpenClawCleanupFailure? = null,
 )

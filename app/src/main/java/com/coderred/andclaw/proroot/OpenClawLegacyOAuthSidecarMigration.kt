@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
 
-// Imported diagnostics may contain credential values. Only this program's count-only result escapes.
+// Imported output may contain credentials. Only bounded allowlisted diagnostics and counts escape.
 const report = process.stdout.write.bind(process.stdout);
 const reportError = process.stderr.write.bind(process.stderr);
 const suppressOutput = function(_chunk, encoding, callback) {
@@ -22,12 +22,344 @@ process.stderr.write = suppressOutput;
 const DIST_DIR = process.env.OPENCLAW_DIST_DIR?.trim() || "/usr/local/lib/node_modules/openclaw/dist";
 const ID_PATTERN = /^[a-f0-9]{32}$/;
 const FILE_PATTERN = /^[a-f0-9]{32}\.json$/;
+const ARCHIVE_PATTERN = /^([a-f0-9]{32})-([a-f0-9]{64})\.json$/;
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const nonBlank = (value) => typeof value === "string" && value.trim() ? value.trim() : undefined;
 const digest = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 const clone = (value) => structuredClone(value);
 const lockOptions = { retries: { retries: 0 }, stale: 30000, staleRecovery: "fail-closed" };
 let phase = "module-discovery";
+const failureCodes = new Set([
+  "ERR_SQLITE_ERROR", "SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_READONLY", "SQLITE_IOERR",
+  "SQLITE_FULL", "SQLITE_CANTOPEN", "SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_AUTH",
+  "EACCES", "EPERM", "EROFS", "ENOSPC", "EDQUOT", "EIO", "EBUSY", "EEXIST", "ENOENT",
+  "EMFILE", "ENFILE", "ETIMEDOUT", "ESTALE", "ENOTDIR", "ELOOP", "EINVAL", "ENOTSUP", "EOPNOTSUPP"
+]);
+const observationCodes = new Set([...failureCodes].filter((code) => /^E[A-Z]+$/.test(code)));
+function failureDetails(error) {
+  try {
+    const pending = [error], seen = new Set(), codes = new Set(), sqliteCodes = new Set();
+    for (let index = 0; index < pending.length && index < 8; index++) {
+      const current = pending[index];
+      if (!isRecord(current) || seen.has(current)) continue;
+      seen.add(current);
+      const code = current.code, errcode = current.errcode;
+      if (failureCodes.has(code)) codes.add(code);
+      if (Number.isSafeInteger(errcode) && errcode >= 0 && errcode <= 2147483647) sqliteCodes.add(errcode);
+      const cause = current.cause, errors = current.errors;
+      if (isRecord(cause) && pending.length < 8) pending.push(cause);
+      if (Array.isArray(errors)) {
+        for (let nested = 0; nested < errors.length && nested < 8 && pending.length < 8; nested++) {
+          if (isRecord(errors[nested])) pending.push(errors[nested]);
+        }
+      }
+    }
+    return (codes.size ? " code=" + [...codes].join(",") : "") +
+      (sqliteCodes.size ? " sqliteErrcode=" + [...sqliteCodes].join(",") : "");
+  } catch {
+    return "";
+  }
+}
+
+function diagnosticIdentityWord(value) {
+  return typeof value === "bigint" && value >= -9223372036854775808n && value <= 18446744073709551615n ?
+    String(BigInt.asUintN(64, value)) : undefined;
+}
+
+// Current path facts only: these are not a diagnosis of the SDK's earlier rejection.
+function observeSharedAdmissionPath(stateDir, filePath, role, identities = false, privateFrom) {
+  const unavailable = (code = "unavailable") => ({ role, kind: "unavailable", code });
+  try {
+    const root = path.resolve(stateDir), target = path.resolve(filePath);
+    if (!inside(root, target)) return { role, kind: "outside-state", code: "none" };
+    const components = target.split(path.sep).filter(Boolean);
+    if (components.length > 64) return unavailable();
+    let current = path.parse(target).root, canonicalRoot = current === root ? fs.realpathSync(root) : undefined;
+    for (let index = 0; index < components.length; index++) {
+      current = path.join(current, components[index]);
+      let stat;
+      try { stat = fs.lstatSync(current, { bigint: true }); }
+      catch (error) {
+        const code = observationCodes.has(error?.code) ? error.code : "unavailable";
+        return error?.code === "ENOENT" ? { role, kind: "missing", code: "ENOENT" } : unavailable(code);
+      }
+      const final = index === components.length - 1;
+      if (privateFrom && inside(privateFrom, current) &&
+          (typeof process.getuid !== "function" || stat.uid !== BigInt(process.getuid()) || (stat.mode & 18n) !== 0n)) {
+        return unavailable();
+      }
+      if (stat.isSymbolicLink()) return { role, kind: final ? "symlink" : "symlink-parent", code: "none" };
+      if (!final && !stat.isDirectory()) return unavailable("ENOTDIR");
+      if (current === root) canonicalRoot = fs.realpathSync(current);
+      if (canonicalRoot && inside(root, current) && !inside(canonicalRoot, fs.realpathSync(current))) {
+        return { role, kind: "outside-state", code: "none" };
+      }
+      if (final) {
+        if (!canonicalRoot) return unavailable();
+        if (!stat.isFile() && !(identities && stat.isDirectory())) return { role, kind: "nonregular", code: "none" };
+        if (typeof stat.nlink !== "bigint" || stat.nlink < 0n || stat.nlink > 18446744073709551615n) return unavailable();
+        let dev, ino;
+        if (identities) {
+          dev = diagnosticIdentityWord(stat.dev); ino = diagnosticIdentityWord(stat.ino);
+          if (dev === undefined || ino === undefined) return unavailable();
+        }
+        return { role, kind: stat.isDirectory() ? "directory" : "regular",
+          ...(identities ? { dev, ino } : {}), nlink: String(stat.nlink), code: "none" };
+      }
+    }
+    return unavailable();
+  } catch (error) {
+    return unavailable(observationCodes.has(error?.code) ? error.code : "unavailable");
+  }
+}
+function reportSharedAdmissionFailure(error, callbackEntered, doctorLock, stateDir, databasePath, protectedPaths) {
+  const fallback = { v: 1, phase: "shared-schema-backup-admission", evidence: "post-failure-current-paths",
+    admission: "unknown", coverage: "unavailable", paths: [{ role: "unknown", kind: "unavailable", code: "unavailable" }] };
+  try {
+    const admission = callbackEntered ? "authority" :
+      error instanceof doctorLock.DoctorSqliteMaintenanceLockUnavailableError ? "state-lock" : "before-callback";
+    const roles = new Map([[databasePath, "database"], [databasePath + "-wal", "wal"],
+      [databasePath + "-shm", "shm"], [databasePath + "-journal", "journal"]]);
+    const observations = [], seen = new Set();
+    let partial = !Array.isArray(protectedPaths) || protectedPaths.length > 4;
+    for (const candidate of Array.isArray(protectedPaths) ? protectedPaths.slice(0, 4) : []) {
+      const role = typeof candidate === "string" ? roles.get(candidate) : undefined;
+      if (!role || seen.has(role)) {
+        partial = true;
+        observations.push({ role: "unknown", kind: "unavailable", code: "unavailable" });
+        continue;
+      }
+      seen.add(role);
+      const observation = observeSharedAdmissionPath(stateDir, candidate, role);
+      if (observation.kind === "unavailable") partial = true;
+      observations.push(observation);
+    }
+    const diagnostic = { ...fallback, admission, coverage: observations.length ? partial ? "partial" : "complete" : "unavailable",
+      paths: observations.length ? observations : fallback.paths };
+    const row = "[andClaw] Shared schema admission diagnostics: " + JSON.stringify(diagnostic) + "\n";
+    report(Buffer.byteLength(row, "utf8") <= 4096 ? row :
+      "[andClaw] Shared schema admission diagnostics: " + JSON.stringify(fallback) + "\n");
+  } catch {
+    try { report("[andClaw] Shared schema admission diagnostics: " + JSON.stringify(fallback) + "\n"); } catch {}
+  }
+}
+
+// These rows describe the original error and current identities, never an earlier unlink's cause.
+const lockErrorKinds = new Set(["Error", "TypeError", "RangeError", "AggregateError", "SuppressedError",
+  "DoctorSqliteMaintenanceLockUnavailableError", "GatewayLockError", "GatewayLockNamespaceError",
+  "GatewayStateOwnerContentionError", "StateDatabaseAccessError", "StateDatabaseMaintenanceScopeError",
+  "StateDatabaseAdmissionPendingError", "StateDatabaseOfflineMaintenanceError", "SqliteSnapshotCleanupError", "FsSafeError",
+  "SqliteSchemaVersionError", "SqliteSchemaMismatchError", "StartupMaintenanceRequiredError"]);
+const lockFailureCodes = new Set([...failureCodes, "file_lock_timeout", "file_lock_stale", "already-exists",
+  "path-mismatch", "not-file", "not-directory", "not-found", "read-failed", "permission-unverified",
+  "helper-failed", "helper-unavailable", "unsupported-platform", "insecure-permissions", "timeout"]);
+const lockSiteScopes = ["doctor-sqlite-maintenance-lock", "gateway-lock", "gateway-state-owner-record",
+  "gateway-state-owner", "gateway-owner-lease", "sqlite-snapshot-source", "sqlite-snapshot-staging",
+  "sqlite-readonly-location-cleanup", "sqlite-lifecycle-errors", "openclaw-state-read-worker",
+  "openclaw-state-worker-context", "openclaw-state-db-readonly", "state-lease-process-owner",
+  "openclaw-state-db-schema-version", "openclaw-state-db-fast-path", "node-sqlite"];
+const fsSafeSiteScopes = ["file-lock-sync", "file-lock-sync-root-acquire", "file-lock-sync-root-held",
+  "file-lock-sync-acquisition", "file-lock-sync-stale-admission", "file-lock-sync-admission",
+  "sidecar-lock-reclaim", "suppressed-error"];
+function safeDiagnosticProperty(value, key, status) {
+  try { return value[key]; } catch { status.unavailable = true; return undefined; }
+}
+function lockFailureGraph(error) {
+  const status = { unavailable: false, truncated: false, cycle: false }, nodes = [], values = [], seen = new Set();
+  const pending = [{ value: error, parent: null, edge: "root" }];
+  const distRoot = path.resolve(DIST_DIR) + path.sep;
+  const packageRoot = path.resolve(DIST_DIR, "../node_modules/@openclaw/fs-safe/dist") + path.sep;
+  const roots = [[pathToFileURL(distRoot).href, false], [distRoot, false],
+    [pathToFileURL(packageRoot).href, true], [packageRoot, true]];
+  for (let index = 0; index < pending.length && nodes.length < 8; index++) {
+    const { value, parent, edge } = pending[index];
+    if (!isRecord(value)) { status.unavailable = true; continue; }
+    if (seen.has(value)) { status.cycle = true; continue; }
+    seen.add(value);
+    const get = (key) => safeDiagnosticProperty(value, key, status);
+    const name = get("name"), code = get("code"), errcode = get("errcode");
+    const node = { id: nodes.length, parent, edge, kind: lockErrorKinds.has(name) ? name : "unknown" };
+    if (node.kind === "unknown") status.unavailable = true;
+    if (lockFailureCodes.has(code)) node.code = code;
+    else if (code !== undefined) status.unavailable = true;
+    if (Number.isSafeInteger(errcode) && errcode >= 0 && errcode <= 2147483647) node.sqliteErrcode = errcode;
+    else if (errcode !== undefined) status.unavailable = true;
+    const stack = get("stack");
+    if (typeof stack === "string") {
+      // Emit only an allowlisted site in this SDK or its exact fs-safe package.
+      if (stack.length > 16384) status.truncated = true;
+      for (const frame of stack.slice(0, 16384).split("\n").slice(1, 33)) {
+        const match = frame.match(/(?:\(|\s)((?:file:\/\/|\/)[^()\n]+):([0-9]{1,7}):([0-9]{1,7})\)?$/);
+        if (!match) continue;
+        const root = roots.find(([candidate]) => match[1].startsWith(candidate));
+        if (!root) continue;
+        const relative = match[1].slice(root[0].length);
+        const scope = root[1] ?
+          fsSafeSiteScopes.find((candidate) => relative === candidate + ".js") :
+          lockSiteScopes.find((candidate) => new RegExp("^" + candidate + "-[A-Za-z0-9_-]+\\.(?:mjs|js)$").test(relative));
+        const line = Number(match[2]), column = Number(match[3]);
+        if (scope && line > 0 && column > 0) {
+          node.site = { scope: root[1] ? "fs-safe-" + scope : scope, line, column }; break;
+        }
+      }
+    }
+    nodes.push(node);
+    values.push(value);
+    const enqueue = (nested, relation) => {
+      if (nested === undefined) return;
+      if (!isRecord(nested)) { status.unavailable = true; return; }
+      if (seen.has(nested)) { status.cycle = true; return; }
+      if (pending.length >= 8) { status.truncated = true; return; }
+      pending.push({ value: nested, parent: node.id, edge: relation });
+    };
+    enqueue(get("cause"), "cause");
+    enqueue(get("error"), "error");
+    enqueue(get("suppressed"), "suppressed");
+    const errors = get("errors");
+    if (Array.isArray(errors)) {
+      const length = safeDiagnosticProperty(errors, "length", status);
+      if (length > 8) status.truncated = true;
+      for (let nested = 0; nested < Math.min(length, 8); nested++) {
+        enqueue(safeDiagnosticProperty(errors, nested, status), "aggregate");
+      }
+    } else if (errors !== undefined) status.unavailable = true;
+  }
+  return { status, nodes, values };
+}
+function reportLockCause(graph) {
+  const diagnostic = { v: 1, pid: process.pid, phase, coverage: "complete", nodes: graph.nodes,
+    ...Object.fromEntries(Object.entries(graph.status).filter(([, value]) => value)) };
+  const prefix = "[andClaw] OAuth lock cause diagnostics: ";
+  const updateCoverage = () => {
+    diagnostic.coverage = !diagnostic.nodes.length ? "unavailable" :
+      diagnostic.unavailable || diagnostic.truncated || diagnostic.cycle ? "partial" : "complete";
+  };
+  updateCoverage();
+  while (Buffer.byteLength(prefix + JSON.stringify(diagnostic) + "\n", "utf8") > 1700 && diagnostic.nodes.length) {
+    diagnostic.nodes.pop();
+    diagnostic.truncated = true;
+    updateCoverage();
+  }
+  report(prefix + JSON.stringify(diagnostic) + "\n");
+}
+function reportLockTargets(graph, env, databasePath, gatewayPaths, stateOwnerPaths, snapshotLifetime, userPaths, preparedLocation) {
+  const files = [], seen = new Set(), candidates = [], scopes = new Set();
+  let partial = false, truncated = false, scanned = 0;
+  const add = (root, target, role, privateFrom) => {
+    if (typeof target !== "string" || !path.isAbsolute(target) || seen.has(target)) return;
+    seen.add(target);
+    if (candidates.length >= 24) { truncated = true; return; }
+    candidates.push({ root, target, role, privateFrom });
+  };
+  // Candidate layouts only, checked against the official staging allocator in dependency contracts.
+  // Never invoke its secure-temp resolver: resolving an unavailable root can create/repair it.
+  try {
+    const platformCache = process.platform === "darwin" ? "Library/Caches" :
+      process.platform === "win32" ? "AppData/Local" : ".cache";
+    const appData = process.platform === "win32" ? env.LOCALAPPDATA?.trim() : undefined;
+    const cache = [env.XDG_CACHE_HOME?.trim(), appData].find((root) => root && path.isAbsolute(root)) ??
+      path.join(userPaths.resolveRequiredOsHomeDir(env), platformCache);
+    const update = env.OPENCLAW_UPDATE_IN_PROGRESS === "1" ? env.TMPDIR?.trim() : undefined;
+    const bases = [update && path.isAbsolute(update) ? update : cache, cache, os.tmpdir()];
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    for (const base of bases) {
+      scopes.add(path.join(base, "openclaw"));
+      scopes.add(path.join(base, uid === undefined ? "openclaw" : "openclaw-" + uid));
+    }
+    scopes.add(path.resolve(os.tmpdir()));
+  } catch { partial = true; }
+  const recognizedSnapshot = (target) => {
+    if (typeof target !== "string" || !path.isAbsolute(target)) return;
+    const root = [...scopes].find((scope) => inside(scope, target));
+    if (!root) return;
+    const relative = path.relative(root, target).split(path.sep);
+    if (relative.length > 8) { partial = true; return; }
+    const index = relative.findIndex((name) => snapshotLifetime.isSqliteSnapshotStagingName(name));
+    if (index < 0) return;
+    const directory = path.join(root, ...relative.slice(0, index + 1));
+    add(root, directory, "sqlite-snapshot-dir", directory);
+    add(root, target, target === directory ? "sqlite-snapshot-dir" : "sqlite-snapshot-file", directory);
+  };
+  let locks = [];
+  try {
+    const paths = gatewayPaths.resolveGatewayLockPaths(env);
+    const owner = stateOwnerPaths.resolveGatewayStateOwnerPath(databasePath);
+    scopes.add(path.dirname(paths.stateLockPath));
+    scopes.add(path.dirname(paths.configLockPath));
+    locks = [["state-owner-lock", owner], ["state-projection-lock", paths.stateLockPath], ["config-lock", paths.configLockPath]]
+      .flatMap(([role, target]) => [[role, target], [role + "-reclaim", target + ".reclaim"]]);
+  } catch { partial = true; }
+  // Recognized error-associated candidates precede the bounded directory census.
+  for (const value of graph.values) {
+    const status = { unavailable: false };
+    for (const key of ["path", "dest", "lockPath"]) {
+      const target = safeDiagnosticProperty(value, key, status);
+      const known = locks.find(([, candidate]) => candidate === target);
+      if (known) add(path.parse(target).root, target, known[0]);
+      recognizedSnapshot(target);
+    }
+    if (status.unavailable) partial = true;
+  }
+  for (const [role, target] of locks) add(path.parse(target).root, target, role);
+  recognizedSnapshot(preparedLocation);
+  const scan = (directory, root = directory, privateFrom, depth = 0) => {
+    const observed = observeSharedAdmissionPath(root, directory, "sqlite-snapshot-dir", true, privateFrom);
+    if (observed.kind === "missing") return;
+    if (observed.kind !== "directory") { partial = true; return; }
+    let handle;
+    try {
+      handle = fs.opendirSync(directory, { bufferSize: 1 });
+      while (scanned < 64) {
+        const entry = handle.readSync();
+        if (!entry) return;
+        scanned++;
+        const target = path.join(directory, entry.name);
+        if (!privateFrom && snapshotLifetime.isSqliteSnapshotStagingName(entry.name)) {
+          add(root, target, "sqlite-snapshot-dir", target);
+          scan(target, root, target, 1);
+        } else if (privateFrom) {
+          add(root, target, entry.isDirectory() ? "sqlite-snapshot-dir" : "sqlite-snapshot-file", privateFrom);
+          if (entry.isDirectory()) {
+            if (depth < 3) scan(target, root, privateFrom, depth + 1);
+            else truncated = true;
+          }
+        }
+      }
+      truncated = true;
+    } catch { partial = true; }
+    finally { try { handle?.closeSync(); } catch { partial = true; } }
+  };
+  for (const scope of scopes) scan(scope);
+  for (const { root, target, role, privateFrom } of candidates) {
+    const fact = observeSharedAdmissionPath(root, target, role, true, privateFrom);
+    if (["unavailable", "outside-state", "symlink-parent", "symlink", "nonregular"].includes(fact.kind)) partial = true;
+    files.push(fact);
+  }
+  const coverage = !files.length ? "unavailable" : partial || truncated ? "partial" : "complete";
+  // Bounded candidate roots are not an authoritative selected staging root or an absence proof.
+  const parts = Math.max(1, Math.ceil(files.length / 6));
+  for (let part = 1; part <= parts; part++) {
+    const row = { v: 1, pid: process.pid, phase, evidence: "post-failure-current-paths", coverage, snapshotCoverage: "partial",
+      ...(truncated ? { truncated: true } : {}), part, parts, files: files.slice((part - 1) * 6, part * 6) };
+    report("[andClaw] OAuth lock target diagnostics: " + JSON.stringify(row) + "\n");
+  }
+}
+function reportLockFailure(error, env, databasePath, gatewayPaths, stateOwnerPaths, snapshotLifetime, userPaths, preparedLocation) {
+  // Diagnostics cannot replace the original exception, even with hostile getters or unavailable paths.
+  try {
+    const graph = lockFailureGraph(error);
+    try { reportLockCause(graph); } catch {}
+    try { reportLockTargets(graph, env, databasePath, gatewayPaths, stateOwnerPaths, snapshotLifetime, userPaths, preparedLocation); }
+    catch {
+      report("[andClaw] OAuth lock target diagnostics: " + JSON.stringify({ v: 1, pid: process.pid, phase,
+        evidence: "post-failure-current-paths", coverage: "unavailable", snapshotCoverage: "unavailable",
+        part: 1, parts: 1, files: [] }) + "\n");
+    }
+  } catch {
+    try { report("[andClaw] OAuth lock cause diagnostics: " + JSON.stringify({
+      v: 1, pid: process.pid, phase, coverage: "unavailable", nodes: [], unavailable: true }) + "\n"); } catch {}
+  }
+}
 
 function fail() { throw new Error("legacy OAuth recovery unavailable"); }
 function sameIdentity(left, right) {
@@ -121,6 +453,18 @@ function listSidecarPaths(directory) {
   return entries.filter((name) => FILE_PATTERN.test(name))
     .map((name) => path.join(directory, name)).sort();
 }
+function listArchivedSidecarPaths(directory) {
+  let entry;
+  try { entry = fs.lstatSync(directory); } catch (error) {
+    if (error?.code === "ENOENT" && !inspectPath(path.join(directory, ".andclaw-census"))) return [];
+    throw error;
+  }
+  if (!entry.isDirectory() || entry.isSymbolicLink() || (entry.mode & 0o7777) !== 0o700 ||
+      entry.uid !== process.getuid()) fail();
+  return fs.readdirSync(directory).filter((name) => ARCHIVE_PATTERN.test(name))
+    .map((name) => path.join(directory, name)).sort();
+}
+
 
 // Follow source-level named/alias exports, accepting identical reexports but never two implementations.
 async function loadExports(prefix, names, accepts = (value) => typeof value === "function") {
@@ -199,7 +543,7 @@ function decodeSidecar(sidecar, seeds) {
   let raw;
   try { raw = JSON.parse(sidecar.bytes.toString("utf8")); } catch { return null; }
   if (!isRecord(raw) || raw.version !== 1 || !nonBlank(raw.profileId) || raw.provider !== "openai-codex") return null;
-  let material;
+  let material, authenticated = false, accountClaims = [];
   const encrypted = raw.encrypted;
   // As in 9.7, a recognized encrypted envelope takes precedence over plaintext fields.
   if (isRecord(encrypted) && encrypted.algorithm === "aes-256-gcm" &&
@@ -211,12 +555,26 @@ function decodeSidecar(sidecar, seeds) {
         decipher.setAAD(Buffer.from(sidecar.id + "\0" + raw.profileId + "\0" + raw.provider, "utf8"));
         decipher.setAuthTag(Buffer.from(encrypted.tag, "base64url"));
         const plaintext = Buffer.concat([decipher.update(Buffer.from(encrypted.ciphertext, "base64url")), decipher.final()]);
-        material = normalizeMaterial(JSON.parse(plaintext.toString("utf8")));
-        if (material) break;
+        const decoded = JSON.parse(plaintext.toString("utf8"));
+        material = normalizeMaterial(decoded);
+        if (material) {
+          authenticated = true;
+          const claims = [nonBlank(decoded.accountId)];
+          for (const token of [material.idToken, material.access]) {
+            try {
+              const parts = token?.split(".");
+              if (parts?.length !== 3) continue;
+              const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+              claims.push(nonBlank(payload?.["https://api.openai.com/auth"]?.chatgpt_account_id));
+            } catch { /* An opaque token supplies no account claim. Never invent one. */ }
+          }
+          accountClaims = [...new Set(claims.filter(Boolean))];
+          break;
+        }
       } catch { /* AES authentication must succeed; never substitute or guess token material. */ }
     }
   } else material = normalizeMaterial(raw);
-  return material ? { profileId: raw.profileId, provider: raw.provider, material } : null;
+  return material ? { profileId: raw.profileId, provider: raw.provider, material, authenticated, accountClaims } : null;
 }
 function walkReferences(raw, visit) {
   if (!raw || typeof raw !== "object") return;
@@ -232,6 +590,39 @@ function profileEntries(source) {
   }
   return [];
 }
+// Match AuthProfileStore's named-profile sanitizer and allocator. A historical collision
+// cannot establish its old insertion order from the current store, so it is not a witness.
+function canonicalNamedProfileBinding(profiles, originalId, currentId) {
+  if (!isRecord(profiles) || !originalId.startsWith("openai-codex:")) return false;
+  const suffix = originalId.substring("openai-codex:".length);
+  if (["default", "codex", "api-key"].includes(suffix)) return false;
+  const sanitized = suffix.toLowerCase().split("")
+    .map(character => /[\p{L}\p{Nd}_-]/u.test(character) ? character : "-").join("").replace(/^-+|-+$/g, "") || "account";
+  const preferred = "openai:" + sanitized;
+  const occupied = { ...profiles };
+  delete occupied[currentId];
+  let allocated = preferred;
+  for (let suffix = 2; Object.hasOwn(occupied, allocated); suffix++) allocated = preferred + "-" + suffix;
+  return allocated === preferred && currentId === allocated;
+}
+function matchesCanonicalBinding(source, profileId, effective, ref, decoded, sidecars) {
+  if (!decoded.authenticated || effective.provider !== "openai" || decoded.provider !== ref.provider ||
+      !canonicalNamedProfileBinding(source.raw?.profiles, decoded.profileId, profileId)) return false;
+  const account = nonBlank(effective.accountId);
+  if (decoded.accountClaims.length > 1 || account && decoded.accountClaims.some(claim => claim !== account)) return false;
+  // The authenticated ref must identify exactly one current profile, never an alias roster.
+  const matches = profileEntries(source).filter(([, profile]) =>
+    isRecord(profile?.oauthRef) && profile.oauthRef.source === ref.source &&
+      profile.oauthRef.provider === ref.provider && profile.oauthRef.id === ref.id);
+  if (matches.length !== 1) return false;
+  // Distinct retained originals which canonicalize to the same name are ambiguous.
+  for (const candidate of sidecars.values()) {
+    if (candidate.id !== ref.id && candidate.decoded?.authenticated &&
+        canonicalNamedProfileBinding(source.raw?.profiles, candidate.decoded.profileId, profileId)) return false;
+  }
+  return true;
+}
+
 function planSource(source, sidecars, parseLegacyCredentialEntry) {
   const updated = clone(source.raw);
   const target = { ...source, raw: updated };
@@ -248,9 +639,10 @@ function planSource(source, sidecars, parseLegacyCredentialEntry) {
     if (!knownRef(ref) || effective?.type !== "oauth") { unresolved++; continue; }
     // A usable inline credential is authoritative even when its historical file is undecodable.
     if (usable(effective)) { delete profile.oauthRef; continue; }
-    if (effective.provider !== ref.provider) { unresolved++; continue; }
     const decoded = sidecar?.decoded;
-    if (!decoded || decoded.profileId !== profileId || decoded.provider !== effective.provider) { unresolved++; continue; }
+    if (!decoded || decoded.provider !== ref.provider ||
+        !(decoded.profileId === profileId && effective.provider === ref.provider ||
+          matchesCanonicalBinding(source, profileId, effective, ref, decoded, sidecars))) { unresolved++; continue; }
     const hydratedProfile = { ...effective, ...decoded.material };
     if (!usable(hydratedProfile)) { unresolved++; continue; }
     Object.assign(profile, decoded.material);
@@ -288,7 +680,7 @@ try {
   const roster = await loadExports("agent-roster-", ["listAgentIds", "listAgentEntries", "readAgentRosterProperty"]);
   const agentIds = await loadExports("agent-id-", ["normalizeAgentId"]);
   const agents = await loadExports("agent-scope-config-", ["resolveAgentDir"]);
-  const userPaths = await loadExports("home-dir-", ["resolveUserPath"]);
+  const userPaths = await loadExports("home-dir-", ["resolveUserPath", "resolveRequiredOsHomeDir"]);
   const locks = await loadExports("file-lock-", ["withFileLock"]);
   const json = await loadExports("json-file-", ["writeJsonTarget"]);
   const readPool = await loadExports("sqlite-read-pool-", ["closeAuthProfileReadPool"]);
@@ -301,8 +693,17 @@ try {
   const agentMaintenance = await loadExports("openclaw-agent-db-maintenance-", ["assertOpenClawAgentDatabaseOwner",
     "migrateOpenClawAgentDatabaseForMaintenance"]);
   const maintenanceLease = await loadExports("openclaw-agent-db-maintenance-lease-", ["withAgentDatabaseMaintenanceLease"]);
-  const doctorLock = await loadExports("doctor-sqlite-maintenance-lock-", ["withDoctorSqliteMaintenanceLock"]);
-  const migrationBackup = await loadExports("doctor-migration-backup-", ["backupDoctorMigrationDatabases"]);
+  const doctorLock = await loadExports("doctor-sqlite-maintenance-lock-",
+    ["withDoctorSqliteMaintenanceLock", "DoctorSqliteMaintenanceLockUnavailableError"]);
+  const migrationBackup = await loadExports("doctor-migration-backup-", ["backupDoctorMigrationDatabases", "backupDoctorSqliteDatabases"]);
+  const stateSchema = await loadExports("openclaw-state-db-fast-path-", ["needsOpenClawStateDatabaseSchemaRepair",
+    "assertOpenClawStateDatabaseOwner"]);
+  const stateVersion = await loadExports("openclaw-state-db-schema-version-", ["assertSupportedStateSchemaVersion"]);
+  const snapshotSource = await loadExports("sqlite-snapshot-source-", ["prepareSqliteReadOnlyLocation"]);
+  const snapshotLifetime = await loadExports("sqlite-readonly-location-cleanup-",
+    ["withPreparedSqliteSnapshot", "isSqliteSnapshotStagingName"]);
+  const gatewayPaths = await loadExports("gateway-lock-", ["resolveGatewayLockPaths"]);
+  const stateOwnerPaths = await loadExports("gateway-state-owner-", ["resolveGatewayStateOwnerPath"]);
 
   phase = "config-inspection";
   const env = { ...process.env };
@@ -322,8 +723,71 @@ try {
   if (includePaths.size && configFiles.length !== includePaths.size + (configSnapshot ? 1 : 0)) fail();
   Object.assign(process.env, env);
   const stateDir = statePaths.resolveStateDir(env);
+  // Even a credential transaction with no SQL in its callback can advance shared state on open.
+  // Run outside the sidecar predicate: normal Doctor/plugin startup can open the same old owner.
+  const sharedDatabasePath = stateDatabasePaths.resolveOpenClawStateSqlitePath(env);
+  if (inspectPath(sharedDatabasePath)) {
+    phase = "shared-schema-backup-admission";
+    let callbackEntered = false, sharedPreparedLocation;
+    const protectedPaths = sqliteFilePaths.resolveSqliteDatabaseFilePaths(sharedDatabasePath);
+    try {
+    await doctorLock.withDoctorSqliteMaintenanceLock({
+      env,
+      operation: "original shared schema preservation",
+      protectedPaths,
+      run: async (authority) => {
+        callbackEntered = true;
+        authority.assertCurrent();
+        phase = "shared-schema-snapshot-preparation";
+        // Inspect a verified private image, not a live read-only handle that may touch WAL/SHM.
+        const prepared = await snapshotSource.prepareSqliteReadOnlyLocation(sharedDatabasePath, {
+          preserveSourceArtifacts: true,
+        });
+        sharedPreparedLocation = prepared.location;
+        const needsRepair = await snapshotLifetime.withPreparedSqliteSnapshot(prepared, (location) => {
+          phase = "shared-schema-inspection";
+          const database = nodeSqlite.openNodeSqliteDatabase(location, { readOnly: true });
+          try {
+            const version = stateVersion.assertSupportedStateSchemaVersion(database, sharedDatabasePath);
+            const owner = stateSchema.assertOpenClawStateDatabaseOwner(database, { pathname: sharedDatabasePath });
+            if (!Number.isSafeInteger(version) || version <= 0 || owner.schema_version !== version) fail();
+          } finally { database.close(); }
+          const repairNeeded = stateSchema.needsOpenClawStateDatabaseSchemaRepair(location);
+          phase = "shared-schema-inspection-cleanup";
+          return repairNeeded;
+        });
+        authority.assertCurrent();
+        if (!needsRepair) return;
+        phase = "shared-schema-backup";
+        // The real stopped-writer authority remains current through exclusive, fsynced publication.
+        // Never use the optional rehearsal exclusion or already-verified snapshot shortcut here.
+        const backups = await migrationBackup.backupDoctorSqliteDatabases({
+          env,
+          pendingDatabasePaths: [sharedDatabasePath],
+          databasePaths: [],
+          authority,
+          requireSnapshots: true,
+        });
+        phase = "shared-schema-backup-verification";
+        authority.assertCurrent();
+        if (backups.warnings.length) {
+          report("[andClaw] Verified original shared database backup retained; cleanup registration unavailable.\n");
+        }
+        phase = "shared-schema-backup-release";
+      },
+    });
+    } catch (error) {
+      reportLockFailure(error, env, sharedDatabasePath, gatewayPaths, stateOwnerPaths, snapshotLifetime, userPaths, sharedPreparedLocation);
+      if (phase === "shared-schema-backup-admission") {
+        reportSharedAdmissionFailure(error, callbackEntered, doctorLock, stateDir, sharedDatabasePath, protectedPaths);
+      }
+      throw error;
+    }
+  }
   const sidecarDir = path.join(paths.resolveOAuthDir(env, stateDir), "auth-profiles");
   const initialPaths = listSidecarPaths(sidecarDir);
+  const retiredDirectory = path.join(sidecarDir, ".andclaw-retired");
+  const initialArchives = listArchivedSidecarPaths(retiredDirectory);
   let counts = { archived: 0, hydrated: 0, preserved: 0, unrecovered: 0 };
 
   function assertConfig() {
@@ -351,7 +815,7 @@ try {
       return path.resolve(directory);
     }
   }
-  function census() {
+  async function census() {
     phase = "source-census";
     // Missing optional credential variables are not a reason to block a healthy or recoverable startup.
     // Unresolved variables that select credential owners/directories, however, make the census ambiguous.
@@ -366,7 +830,9 @@ try {
     }
     assertConfig();
     readPool.closeAuthProfileReadPool();
-    const ownership = shared.reloadSharedAuthStoreOwnership(env);
+    // 10.10 publishes shared-owner facts from an admitted worker read before sync path consumers.
+    const ownership = await shared.reloadSharedAuthStoreOwnership(env);
+    assertConfig();
     const configuredOwners = new Map();
     const authoredRoster = roster.readAgentRosterProperty(cfg);
     if (authoredRoster && (authoredRoster.kind === "entries" ? !isRecord(authoredRoster.value) : !Array.isArray(authoredRoster.value))) fail();
@@ -543,20 +1009,33 @@ try {
     return verifyArchive(sidecar.archivePath, sidecar);
   }
 
-  if (initialPaths.length) {
+  if (initialPaths.length || initialArchives.length) {
     phase = "migration-lock";
     await locks.withFileLock(path.join(sidecarDir, ".andclaw-oauth-sidecar-migration"), lockOptions, async () => {
-      if (!isDeepStrictEqual(initialPaths, listSidecarPaths(sidecarDir))) fail();
-      const baseline = census();
+      if (!isDeepStrictEqual(initialPaths, listSidecarPaths(sidecarDir)) ||
+          !isDeepStrictEqual(initialArchives, listArchivedSidecarPaths(retiredDirectory))) fail();
+      const baseline = await census();
       const sidecars = new Map();
       const seeds = readSeeds(env, stateDir, cfg);
-      for (const filePath of initialPaths) {
-        if (!FILE_PATTERN.test(path.basename(filePath))) fail();
+      for (const filePath of [...initialPaths, ...initialArchives]) {
+        const archived = ARCHIVE_PATTERN.exec(path.basename(filePath));
+        const isRetired = path.dirname(filePath) === retiredDirectory;
+        if (isRetired ? !archived : !FILE_PATTERN.test(path.basename(filePath))) fail();
         const snapshot = snapshotFile(filePath, false);
-        if (!snapshot) fail();
-        const sidecar = { ...snapshot, id: path.basename(filePath, ".json"), referenced: false };
+        if (!snapshot || isRetired && (snapshot.sha256 !== archived[2] ||
+            (snapshot.stat.mode & 0o7777n) !== 0o600n || snapshot.stat.uid !== BigInt(process.getuid()))) fail();
+        const id = isRetired ? archived[1] : path.basename(filePath, ".json");
+        const previous = sidecars.get(id);
+        if (previous) {
+          if (previous.sha256 !== snapshot.sha256) {
+            previous.ambiguous = true;
+            previous.decoded = null;
+          }
+          continue;
+        }
+        const sidecar = { ...snapshot, id, isRetired, referenced: false };
         sidecar.decoded = decodeSidecar(sidecar, seeds);
-        sidecars.set(sidecar.id, sidecar);
+        sidecars.set(id, sidecar);
       }
       const planned = baseline.sources.filter((source) => source.raw !== null).map((source) => ({
         source, ...planSource(source, sidecars, legacyCredentials.parseLegacyCredentialEntry)
@@ -569,10 +1048,15 @@ try {
           counts.unrecovered++;
         });
       }
+      // Completed retirements need not invalidate normal startup maintenance on every launch.
+      if (!initialPaths.length && planned.every((item) => !item.changed)) {
+        counts.unrecovered += planned.reduce((total, item) => total + item.unresolved, 0);
+        return;
+      }
       const sourceLocks = [...new Set(baseline.sources.filter((source) => source.snapshot).map((source) => source.snapshot.canonical))].sort();
       phase = "source-locks";
       await withSourceLocks(sourceLocks, async () => {
-        assertCensus(baseline, census());
+        assertCensus(baseline, await census());
         for (const sidecar of sidecars.values()) assertSnapshot(sidecar);
         // The existing app cache must not skip Doctor after retirement or an interrupted retry.
         phase = "maintenance-cache";
@@ -586,8 +1070,10 @@ try {
         const archiveDirectory = ensureArchiveDirectory();
         // Archive every original before publishing any credential change. Never overwrite an archive.
         for (const sidecar of sidecars.values()) {
-          sidecar.archivePath = path.join(archiveDirectory, sidecar.id + "-" + sidecar.sha256 + ".json");
-          publishArchive(sidecar, archiveDirectory);
+          sidecar.archivePath = sidecar.isRetired ? sidecar.path :
+            path.join(archiveDirectory, sidecar.id + "-" + sidecar.sha256 + ".json");
+          if (sidecar.isRetired) verifyArchive(sidecar.archivePath, sidecar);
+          else publishArchive(sidecar, archiveDirectory);
         }
         syncDirectory(archiveDirectory);
         const publish = async (assertCurrent) => {
@@ -627,7 +1113,7 @@ try {
           }
           source.raw = updated;
         }
-        assertCensus(baseline, census());
+        assertCensus(baseline, await census());
         assertCurrent?.();
         if (!isDeepStrictEqual(initialPaths, listSidecarPaths(sidecarDir))) fail();
         for (const sidecar of sidecars.values()) {
@@ -638,6 +1124,7 @@ try {
         const retired = [];
         try {
           for (const sidecar of sidecars.values()) {
+            if (sidecar.isRetired) continue;
             assertCurrent?.();
             assertSnapshot(sidecar);
             verifyArchive(sidecar.archivePath, sidecar);
@@ -654,8 +1141,9 @@ try {
           }
           throw error;
         }
-        counts.archived = sidecars.size;
-        counts.preserved = [...sidecars.values()].filter((sidecar) => !sidecar.referenced || !sidecar.decoded).length;
+        const newlyRetired = [...sidecars.values()].filter((sidecar) => !sidecar.isRetired);
+        counts.archived = newlyRetired.length;
+        counts.preserved = newlyRetired.filter((sidecar) => !sidecar.referenced || !sidecar.decoded).length;
         };
         const changedDatabases = planned.filter((item) => item.changed && item.source.key.startsWith("db:"));
         if (changedDatabases.length === 0) {
@@ -671,7 +1159,7 @@ try {
                 item.source.schema && item.source.schema.version < schemaContract.OPENCLAW_AGENT_SCHEMA_VERSION);
               const prepareSchemas = async (maintenance) => {
                 authority.assertCurrent();
-                assertCensus(baseline, census());
+                assertCensus(baseline, await census());
                 for (const { source } of olderAgents) {
                   phase = "agent-schema-maintenance";
                   maintenance.assertOwned();
@@ -690,7 +1178,7 @@ try {
                   source.schema = inspectAgentSchema(source.path, source.schema.agentId);
                   if (source.schema.version !== schemaContract.OPENCLAW_AGENT_SCHEMA_VERSION) fail();
                   // Legitimate schema maintenance may change session/storage structures, never auth material.
-                  assertCensus(baseline, census());
+                  assertCensus(baseline, await census());
                 }
                 authority.assertCurrent();
               };
@@ -698,7 +1186,7 @@ try {
                 // Canonical schema migration can intentionally reinterpret historical observations.
                 // Keep the verified original database generation before any targeted schema mutation.
                 authority.assertCurrent();
-                assertCensus(baseline, census());
+                assertCensus(baseline, await census());
                 phase = "agent-schema-backup";
                 const backups = await migrationBackup.backupDoctorMigrationDatabases({
                   env,
@@ -707,7 +1195,7 @@ try {
                     .map((source) => source.path),
                 });
                 authority.assertCurrent();
-                assertCensus(baseline, census());
+                assertCensus(baseline, await census());
                 if (backups.warnings.length) {
                   report("[andClaw] Verified original database backups retained; cleanup registration unavailable.\n");
                 }
@@ -717,7 +1205,7 @@ try {
               // Runtime auth connections must open only after the inner schema authority has ended.
               // The outer stopped-writer lock stays held across revalidation, commit, and retirement.
               authority.assertCurrent();
-              assertCensus(baseline, census());
+              assertCensus(baseline, await census());
               await publish(() => authority.assertCurrent());
               authority.assertCurrent();
             },
@@ -725,6 +1213,7 @@ try {
           } catch (error) {
             // Final admission/lease-release failures must retain the old source too, without clobbering new data.
             for (const sidecar of sidecars.values()) {
+              if (sidecar.isRetired) continue;
               try { if (!inspectPath(sidecar.path)) writeExclusive(sidecar.path, sidecar.bytes); } catch { /* Durable private data remains. */ }
             }
             throw error;
@@ -739,8 +1228,9 @@ try {
   if (counts.unrecovered || counts.preserved) {
     report("[andClaw] Preserved historical OAuth data may remain unavailable; use app Settings to reauthenticate if required.\n");
   }
-} catch {
-  reportError("[andClaw] Legacy OAuth sidecar recovery failed safely; original or privately archived data retained. phase=" + phase + ".\n");
+} catch (error) {
+  reportError("[andClaw] Legacy OAuth sidecar recovery failed safely; original or privately archived data retained. phase=" +
+    phase + failureDetails(error) + ".\n");
   process.exitCode = 1;
 }
 """.trimIndent()

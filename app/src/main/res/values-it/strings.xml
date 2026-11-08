@@ -336,6 +336,11 @@ Non chiudere né forzare l’arresto dell’app mentre il ripristino è in corso
     <string name="settings_ollama_host_address">Indirizzo host</string>
     <string name="settings_ollama_docs_link">Apri la documentazione di Ollama →</string>
     <string name="settings_openclaw_update_action">Aggiorna OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">Reinstalla il motore OpenClaw</string>
+    <string name="settings_openclaw_reinstall_confirmation">Reinstallare solo il motore OpenClaw incluso nell’app?\n\nAccount, impostazioni, conversazioni e file dell’area di lavoro verranno conservati. Il gateway verrà arrestato durante l’installazione.</string>
+    <string name="openclaw_scoped_recovery_action">Ripristina l’aggiornamento OpenClaw non riuscito</string>
+    <string name="openclaw_scoped_recovery_confirm">Ripara nell’ambito e riprova</string>
+    <string name="openclaw_scoped_recovery_confirmation">Arrestare il gateway e riprovare l’aggiornamento con una riparazione limitata e una tantum?\n\nÈ possibile riparare solo i metadati di collegamenti fisici orfani nelle directory di pulizia del motore gestite dall’app, dopo aver dimostrato l’assenza di alias attivi in rootfs e nel montaggio /dev/shm privato dell’app. Account, impostazioni, conversazioni e file dell’area di lavoro non vengono eliminati.\n\nLa conservazione dei vecchi collegamenti spostati al di fuori di questo ambito non è garantita. Alias attivi, scansioni incomplete, modifiche simultanee o proprietà incerte interrompono la riparazione. Questa autorizzazione vale solo per questo tentativo.</string>
     <string name="settings_openclaw_update_running">Aggiornamento di OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">Aggiornamento disponibile: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">OpenClaw installato: %1$s</string>

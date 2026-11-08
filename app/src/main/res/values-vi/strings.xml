@@ -335,6 +335,11 @@ Trong khi khôi phục đang chạy, đừng đóng hoặc buộc dừng ứng d
     <string name="settings_ollama_host_address">Địa chỉ máy chủ</string>
     <string name="settings_ollama_docs_link">Mở tài liệu Ollama →</string>
     <string name="settings_openclaw_update_action">Cập nhật OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">Cài đặt lại bộ máy OpenClaw</string>
+    <string name="settings_openclaw_reinstall_confirmation">Chỉ cài đặt lại bộ máy OpenClaw đi kèm ứng dụng?\n\nTài khoản, cài đặt, cuộc trò chuyện và tệp không gian làm việc sẽ được giữ nguyên. Cổng kết nối sẽ dừng trong quá trình cài đặt.</string>
+    <string name="openclaw_scoped_recovery_action">Khôi phục bản cập nhật OpenClaw thất bại</string>
+    <string name="openclaw_scoped_recovery_confirm">Sửa trong phạm vi và thử lại</string>
+    <string name="openclaw_scoped_recovery_confirmation">Dừng gateway và thử cập nhật lại với một lần sửa chữa có giới hạn phạm vi?\n\nChỉ siêu dữ liệu liên kết cứng mồ côi trong các thư mục dọn dẹp bộ máy do ứng dụng quản lý mới được sửa, sau khi chứng minh không có bí danh còn hoạt động trong rootfs và điểm gắn /dev/shm riêng của ứng dụng. Tài khoản, cài đặt, cuộc trò chuyện và tệp không gian làm việc không bị xóa.\n\nKhông thể bảo đảm giữ nguyên các liên kết cũ đã được chuyển ra ngoài phạm vi này. Bí danh còn hoạt động, quét chưa đầy đủ, thay đổi đồng thời hoặc quyền sở hữu không rõ ràng sẽ dừng việc sửa chữa. Quyền này chỉ áp dụng cho lần thử này.</string>
     <string name="settings_openclaw_update_running">Đang cập nhật OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">Có bản cập nhật: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">OpenClaw đã cài: %1$s</string>

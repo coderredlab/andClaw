@@ -22,6 +22,8 @@ data class GatewayState(
     val startupAttemptGeneration: Long = -1L,
     val startupStartedAtElapsedMs: Long = -1L,
     val gatewayStartedAtElapsedMs: Long = -1L,
+    val requiresGatewayTreeProof: Boolean = false,
+    val gatewayTreeReceipt: String? = null,
 )
 
 data class SetupState(

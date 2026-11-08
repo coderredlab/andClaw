@@ -89,7 +89,7 @@ internal object OpenClawPluginInstallStateStore {
           throw new Error("Missing official export: " + exportName);
         }
         const readRecords = await load("installed-plugin-index-record-reader-",
-          "readPersistedInstalledPluginIndexInstallRecords");
+          "readPersistedInstalledPluginIndexInstallRecordsAsync");
         const refresh = await load("installed-plugin-index-store-write-",
           "refreshPersistedInstalledPluginIndex");
         const template = JSON.parse(fs.readFileSync(path.join(stateDir,

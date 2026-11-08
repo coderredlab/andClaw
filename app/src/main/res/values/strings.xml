@@ -225,6 +225,11 @@ Failed: %2$d</string>
     <string name="settings_openclaw_doctor_fix_success">OpenClaw repair completed</string>
     <string name="settings_openclaw_doctor_fix_failed">OpenClaw repair failed</string>
     <string name="settings_openclaw_update_action">Update OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">Reinstall OpenClaw engine</string>
+    <string name="settings_openclaw_reinstall_confirmation">Reinstall only the bundled OpenClaw engine?\n\nAccounts, settings, conversations and workspace files will be preserved. Gateway will be stopped during installation.</string>
+    <string name="openclaw_scoped_recovery_action">Recover failed OpenClaw update</string>
+    <string name="openclaw_scoped_recovery_confirm">Repair within scope and retry</string>
+    <string name="openclaw_scoped_recovery_confirmation">Stop Gateway and retry the update with a one-time scoped repair?\n\nOnly orphan hardlink metadata proven to have no live aliases in rootfs and the app-private /dev/shm bind may be repaired, within app-managed engine cleanup trees. Accounts, settings, conversations and workspace files are not deleted.\n\nPreservation of historical links moved outside this scope cannot be guaranteed. Live aliases, an incomplete scan, concurrent changes or uncertain ownership stop the repair. This permission applies only to this attempt.</string>
     <string name="settings_openclaw_update_running">Updating OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">Update available: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">Installed OpenClaw: %1$s</string>

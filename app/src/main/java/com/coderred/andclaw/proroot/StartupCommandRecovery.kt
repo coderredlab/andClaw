@@ -14,6 +14,8 @@ internal class StartupCommandRecovery(
     private val appUid: Int,
     private val bootId: String,
     private val procDirectory: File = File("/proc"),
+    private val nativeLauncher: String? = null,
+    private val legacyProver: ((File, StructStat, StructStat) -> Boolean)? = null,
 ) {
     private val receiptDirectory = receiptDirectory.absoluteFile
     private data class Supervisor(val pid: Int, val receiptName: String?, val exited: Boolean)
@@ -63,7 +65,12 @@ internal class StartupCommandRecovery(
         }
     }
 
-    fun awaitQuiescent(timeoutMs: Long = 5_000L): Set<Int> {
+    fun awaitQuiescent(timeoutMs: Long = 5_000L): Set<Int> =
+        NativeLaunchAdmission.withAdmission(checkNotNull(receiptDirectory.parentFile)) {
+            awaitQuiescentAdmitted(timeoutMs)
+        }
+
+    private fun awaitQuiescentAdmitted(timeoutMs: Long): Set<Int> {
         var directoryDescriptor: FileDescriptor? = null
         val receipts = mutableListOf<Receipt>()
         try {
@@ -87,6 +94,10 @@ internal class StartupCommandRecovery(
                     if (!OsConstants.S_ISREG(identity.st_mode) || identity.st_uid != appUid ||
                         identity.st_nlink != 1L || identity.st_mode and 0x3f != 0 || identity.st_size > 96L
                     ) throw StartupCommandTerminationException("Startup receipt is not an owned private regular file.")
+                    val mode = identity.st_mode and 0xfff
+                    if (StartupKernelLease.isReceipt(file) && mode != 0x180 && mode != 0x100) {
+                        throw StartupCommandTerminationException("Kernel lifetime receipt mode changed.")
+                    }
                     val receipt = Receipt(file, descriptor, identity, directoryIdentity)
                     receipt.claim()
                     receipts.add(receipt)
@@ -97,15 +108,43 @@ internal class StartupCommandRecovery(
             }
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
             val protectedPids = mutableSetOf<Int>()
+            val retiredReceipts = mutableSetOf<String>()
+            val attemptedLegacyProofs = mutableSetOf<String>()
             while (true) {
                 requireDirectoryIdentity(receiptDirectory, directoryIdentity)
-                val supervisors = supervisors()
+                val iterator = receipts.iterator()
+                while (iterator.hasNext()) {
+                    val receipt = iterator.next()
+                    val kernelReceipt = StartupKernelLease.isReceipt(receipt.file)
+                    if (!receipt.matchesPath()) throw StartupCommandTerminationException("Startup receipt identity changed.")
+                    val retired = if (kernelReceipt) {
+                        val launcher = nativeLauncher
+                            ?: throw StartupCommandTerminationException("Kernel lifetime proof capability is unavailable.")
+                        StartupKernelLease.retire(
+                            launcher, checkNotNull(receiptDirectory.parentFile), receipt.file,
+                            receipt.identity, receipt.directoryIdentity,
+                        )
+                    } else if (legacyProver != null && receiptBootId(receipt.file.name) == bootId &&
+                        receipt.text() == READY && attemptedLegacyProofs.add(receipt.file.name)
+                    ) {
+                        // One bounded kernel admission attempt, not a proc-empty
+                        // shortcut, forced stop, retry loop or ready-v2 upgrade.
+                        legacyProver.invoke(receipt.file, receipt.identity, receipt.directoryIdentity)
+                    } else false
+                    if (retired) {
+                        retiredReceipts.add(receipt.file.name)
+                        iterator.remove()
+                        Os.close(receipt.descriptor)
+                    }
+                }
+                val supervisors = supervisors().filterNot { it.receiptName in retiredReceipts }
                 supervisors.forEach { protectedPids.add(it.pid) }
                 val contents = receipts.associate { it.file.name to it.text() }
                 val allSupervisorsExited = supervisors.all {
                     it.exited && it.receiptName?.let { name -> parseCompletion(contents[name].orEmpty()) != null } == true
                 }
                 val allReceiptsResolved = receipts.all { receipt ->
+                    if (StartupKernelLease.isReceipt(receipt.file)) return@all false
                     val text = checkNotNull(contents[receipt.file.name])
                     parseCompletion(text) != null ||
                         receiptBootId(receipt.file.name)?.let { it != bootId } == true ||
@@ -262,11 +301,29 @@ internal class StartupCommandRecovery(
         private fun isReceiptName(name: String): Boolean = name.startsWith(RECEIPT_PREFIX) && name.endsWith(".receipt")
 
         private fun receiptBootId(name: String): String? {
-            val suffix = name.removePrefix(RECEIPT_PREFIX)
+            val prefix = if (name.startsWith(StartupKernelLease.RECEIPT_PREFIX)) StartupKernelLease.RECEIPT_PREFIX else RECEIPT_PREFIX
+            val suffix = name.removePrefix(prefix)
             return suffix.take(36).takeIf { suffix.getOrNull(36) == '-' && BOOT_ID.matches(it) }
         }
 
+        internal fun gatewayReceiptBootId(name: String): String? {
+            if (File(name).name != name || !name.startsWith("gateway-") || !name.endsWith(".receipt")) return null
+            val suffix = name.removePrefix("gateway-").removeSuffix(".receipt")
+            val boot = suffix.take(36)
+            val token = suffix.drop(37)
+            return boot.takeIf {
+                suffix.getOrNull(36) == '-' && BOOT_ID.matches(it) && token.isNotEmpty() &&
+                    token.all { character -> character in 'a'..'z' || character in 'A'..'Z' ||
+                        character in '0'..'9' || character == '-' || character == '_' }
+            }
+        }
+
         internal fun parseCompletion(text: String): Int? {
+            if (text.startsWith(StartupKernelLease.READY)) {
+                val status = text.removePrefix(StartupKernelLease.READY).removePrefix("reaped-v2:")
+                    .removeSuffix("\n").toIntOrNull()?.takeIf { it in 0..255 } ?: return null
+                return status.takeIf { text == "${StartupKernelLease.READY}reaped-v2:$status\n" }
+            }
             val status = text.removePrefix(READY).removePrefix("reaped-v1:")
                 .removeSuffix("\n").toIntOrNull()?.takeIf { it in 0..255 } ?: return null
             val done = "reaped-v1:$status\n"
@@ -282,6 +339,7 @@ internal class StartupCommandRecovery(
         }.getOrNull()
 
         internal fun isSupervisorCommand(argv: List<String>): Boolean =
-            argv.size > 1 && File(argv[0]).name == ProrootManager.PROROOT_LAUNCHER_LIB && argv[1] == "--supervise-command"
+            argv.size > 1 && File(argv[0]).name == ProrootManager.PROROOT_LAUNCHER_LIB &&
+                (argv[1] == "--supervise-command" || argv[1] == "--supervise-gateway")
     }
 }

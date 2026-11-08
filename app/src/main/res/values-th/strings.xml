@@ -335,6 +335,11 @@
     <string name="settings_ollama_host_address">ที่อยู่โฮสต์</string>
     <string name="settings_ollama_docs_link">เปิดเอกสาร Ollama →</string>
     <string name="settings_openclaw_update_action">อัปเดต OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">ติดตั้งเอนจิน OpenClaw ใหม่</string>
+    <string name="settings_openclaw_reinstall_confirmation">ติดตั้งเฉพาะเอนจิน OpenClaw ที่มาพร้อมแอปใหม่หรือไม่?\n\nบัญชี การตั้งค่า การสนทนา และไฟล์ในพื้นที่ทำงานจะยังคงอยู่ เกตเวย์จะหยุดทำงานระหว่างการติดตั้ง</string>
+    <string name="openclaw_scoped_recovery_action">กู้คืนการอัปเดต OpenClaw ที่ล้มเหลว</string>
+    <string name="openclaw_scoped_recovery_confirm">ซ่อมแซมภายในขอบเขตแล้วลองใหม่</string>
+    <string name="openclaw_scoped_recovery_confirmation">หยุดเกตเวย์แล้วลองอัปเดตอีกครั้งด้วยการซ่อมแซมเฉพาะขอบเขตสำหรับครั้งนี้หรือไม่?\n\nจะซ่อมแซมเฉพาะเมทาดาทาของฮาร์ดลิงก์กำพร้าในไดเรกทอรีล้างข้อมูลเอนจินที่แอปจัดการ เมื่อพิสูจน์ได้ว่าไม่มีนามแฝงที่ยังใช้งานอยู่ใน rootfs และการผูก /dev/shm ส่วนตัวของแอปเท่านั้น บัญชี การตั้งค่า บทสนทนา และไฟล์พื้นที่ทำงานจะไม่ถูกลบ\n\nไม่สามารถรับประกันการเก็บรักษาลิงก์เก่าที่ถูกย้ายออกนอกขอบเขตนี้ได้ หากพบนามแฝงที่ยังใช้งานอยู่ การสแกนไม่สมบูรณ์ การเปลี่ยนแปลงพร้อมกัน หรือความเป็นเจ้าของที่ไม่แน่นอน การซ่อมแซมจะหยุดลง การอนุญาตนี้ใช้เฉพาะการลองครั้งนี้เท่านั้น</string>
     <string name="settings_openclaw_update_running">กำลังอัปเดต OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">มีอัปเดต: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">OpenClaw ที่ติดตั้ง: %1$s</string>

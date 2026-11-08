@@ -335,6 +335,11 @@
     <string name="settings_ollama_host_address">Адрес хоста</string>
     <string name="settings_ollama_docs_link">Открыть документацию Ollama →</string>
     <string name="settings_openclaw_update_action">Обновить OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">Переустановить движок OpenClaw</string>
+    <string name="settings_openclaw_reinstall_confirmation">Переустановить только движок OpenClaw, входящий в состав приложения?\n\nАккаунты, настройки, разговоры и файлы рабочего пространства будут сохранены. На время установки шлюз будет остановлен.</string>
+    <string name="openclaw_scoped_recovery_action">Восстановить неудавшееся обновление OpenClaw</string>
+    <string name="openclaw_scoped_recovery_confirm">Исправить в заданных пределах и повторить</string>
+    <string name="openclaw_scoped_recovery_confirmation">Остановить шлюз и повторить обновление с однократным исправлением в ограниченной области?\n\nИсправляются только осиротевшие метаданные жёстких ссылок в управляемых приложением каталогах очистки движка, если доказано отсутствие действующих псевдонимов в rootfs и приватном подключении /dev/shm приложения. Учётные записи, настройки, разговоры и файлы рабочего пространства не удаляются.\n\nСохранение старых ссылок, перемещённых за пределы этой области, не гарантируется. Действующие псевдонимы, неполное сканирование, одновременные изменения или неясное владение останавливают исправление. Разрешение действует только для этой попытки.</string>
     <string name="settings_openclaw_update_running">Обновление OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">Доступно обновление: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">Установленный OpenClaw: %1$s</string>

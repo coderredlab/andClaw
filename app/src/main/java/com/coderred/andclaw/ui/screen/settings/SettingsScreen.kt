@@ -398,6 +398,7 @@ fun SettingsScreen(
     var showOssLicensesDialog by remember { mutableStateOf(false) }
     var showRecoveryInstallConfirmDialog by remember { mutableStateOf(false) }
     var showOpenClawUpdateConfirmDialog by remember { mutableStateOf(false) }
+    var showScopedRecoveryConfirmDialog by remember { mutableStateOf(false) }
     var showWhatsAppActionDialog by remember { mutableStateOf(false) }
     var showTransferExportPasswordDialog by remember { mutableStateOf(false) }
     var showTransferImportPasswordDialog by remember { mutableStateOf(false) }
@@ -1406,7 +1407,9 @@ fun SettingsScreen(
                 }
             }
 
-            if (selectedSettingsTabIndex == 3 && isOpenClawUpdateAvailable) {
+            if (selectedSettingsTabIndex == 3 &&
+                (isOpenClawUpdateAvailable || !bundledOpenClawVersion.isNullOrBlank())
+            ) {
                 FilledTonalButton(
                     onClick = { showOpenClawUpdateConfirmDialog = true },
                     enabled = !isMaintenanceBusy,
@@ -1415,8 +1418,10 @@ fun SettingsScreen(
                     Text(
                         if (isOpenClawUpdateRunning) {
                             stringResource(R.string.settings_openclaw_update_running)
-                        } else {
+                        } else if (isOpenClawUpdateAvailable) {
                             stringResource(R.string.settings_openclaw_update_action)
+                        } else {
+                            stringResource(R.string.settings_openclaw_reinstall_action)
                         },
                     )
                 }
@@ -1873,15 +1878,55 @@ fun SettingsScreen(
         )
     }
 
+    if (showScopedRecoveryConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showScopedRecoveryConfirmDialog = false },
+            title = { Text(stringResource(R.string.openclaw_scoped_recovery_action)) },
+            text = {
+                Text(
+                    stringResource(R.string.openclaw_scoped_recovery_confirmation),
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showScopedRecoveryConfirmDialog = false
+                    viewModel.runOpenClawUpdate(confirmedScopedRecovery = true)
+                }) {
+                    Text(stringResource(R.string.openclaw_scoped_recovery_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showScopedRecoveryConfirmDialog = false }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            },
+        )
+    }
+
     if (showOpenClawUpdateConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showOpenClawUpdateConfirmDialog = false },
             shape = RoundedCornerShape(24.dp),
-            title = { Text(stringResource(R.string.settings_openclaw_update_action)) },
+            title = {
+                Text(
+                    stringResource(
+                        if (isOpenClawUpdateAvailable) {
+                            R.string.settings_openclaw_update_action
+                        } else {
+                            R.string.settings_openclaw_reinstall_action
+                        },
+                    ),
+                )
+            },
             text = {
                 Text(
-                    text = openClawVersionInfoText
-                        ?: stringResource(R.string.settings_openclaw_update_action),
+                    text = if (isOpenClawUpdateAvailable) {
+                        openClawVersionInfoText
+                            ?: stringResource(R.string.settings_openclaw_update_action)
+                    } else {
+                        stringResource(R.string.settings_openclaw_reinstall_confirmation)
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },
@@ -2384,7 +2429,7 @@ fun SettingsScreen(
         )
     }
 
-    if (openClawUpdateResult != null) {
+    if (openClawUpdateResult != null && !showScopedRecoveryConfirmDialog) {
         AlertDialog(
             onDismissRequest = { viewModel.consumeOpenClawUpdateResult() },
             shape = RoundedCornerShape(24.dp),
@@ -2404,8 +2449,27 @@ fun SettingsScreen(
                 )
             },
             confirmButton = {
-                TextButton(onClick = { viewModel.consumeOpenClawUpdateResult() }) {
-                    Text(stringResource(android.R.string.ok))
+                TextButton(onClick = {
+                    if (openClawUpdateResult?.canRequestScopedRecovery == true) {
+                        showScopedRecoveryConfirmDialog = true
+                    } else {
+                        viewModel.consumeOpenClawUpdateResult()
+                    }
+                }) {
+                    Text(stringResource(
+                        if (openClawUpdateResult?.canRequestScopedRecovery == true) {
+                            R.string.openclaw_scoped_recovery_action
+                        } else {
+                            android.R.string.ok
+                        },
+                    ))
+                }
+            },
+            dismissButton = {
+                if (openClawUpdateResult?.canRequestScopedRecovery == true) {
+                    TextButton(onClick = { viewModel.consumeOpenClawUpdateResult() }) {
+                        Text(stringResource(android.R.string.cancel))
+                    }
                 }
             },
         )

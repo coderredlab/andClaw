@@ -336,6 +336,11 @@ Ne fermez pas l’application et ne forcez pas son arrêt tant que la récupéra
     <string name="settings_ollama_host_address">Adresse de l’hôte</string>
     <string name="settings_ollama_docs_link">Ouvrir la documentation Ollama →</string>
     <string name="settings_openclaw_update_action">Mettre à jour OpenClaw</string>
+    <string name="settings_openclaw_reinstall_action">Réinstaller le moteur OpenClaw</string>
+    <string name="settings_openclaw_reinstall_confirmation">Réinstaller uniquement le moteur OpenClaw fourni avec l’application ?\n\nLes comptes, paramètres, conversations et fichiers de l’espace de travail seront conservés. La passerelle sera arrêtée pendant l’installation.</string>
+    <string name="openclaw_scoped_recovery_action">Récupérer la mise à jour OpenClaw échouée</string>
+    <string name="openclaw_scoped_recovery_confirm">Réparer dans le périmètre et réessayer</string>
+    <string name="openclaw_scoped_recovery_confirmation">Arrêter la passerelle et réessayer la mise à jour avec une réparation ponctuelle et limitée ?\n\nSeules les métadonnées de liens physiques orphelins des répertoires de nettoyage du moteur gérés par l’application peuvent être réparées, après avoir prouvé l’absence d’alias actifs dans rootfs et le montage /dev/shm privé de l’application. Les comptes, paramètres, conversations et fichiers de l’espace de travail ne sont pas supprimés.\n\nLa préservation des anciens liens déplacés hors de ce périmètre ne peut pas être garantie. Des alias actifs, une analyse incomplète, des modifications simultanées ou une propriété incertaine arrêtent la réparation. Cette autorisation ne vaut que pour cette tentative.</string>
     <string name="settings_openclaw_update_running">Mise à jour d’OpenClaw…</string>
     <string name="settings_openclaw_update_available_version">Mise à jour disponible : %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">OpenClaw installé : %1$s</string>

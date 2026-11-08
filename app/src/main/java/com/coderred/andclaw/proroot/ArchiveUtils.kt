@@ -1,8 +1,6 @@
 package com.coderred.andclaw.proroot
 
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
@@ -15,7 +13,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Paths
-import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.CoroutineContext
 
 object ArchiveUtils {
 
@@ -24,6 +22,8 @@ object ArchiveUtils {
     /**
      * tar.gz 파일을 지정 디렉토리에 압축 해제한다.
      * symlink, hardlink, 파일 퍼미션을 보존한다.
+     * Blocking: the caller supplies its cancellation context and IO dispatch.
+     * App-owned installation runs inside TarInstaller's native admission gate.
      * zip-slip 공격을 방지한다.
      *
      * @param tarGzFile 압축 파일
@@ -31,12 +31,14 @@ object ArchiveUtils {
      * @param stripComponents 경로에서 제거할 선행 컴포넌트 수 (tar --strip-components와 동일)
      * @param onProgress 진행률 콜백 (추출된 엔트리 수)
      */
-    suspend fun extractTarGz(
+    fun extractTarGz(
         tarGzFile: File,
         destDir: File,
+        operationContext: CoroutineContext,
         stripComponents: Int = 0,
         onProgress: (extractedEntries: Int) -> Unit = {},
-    ) = withContext(Dispatchers.IO) {
+    ): Int {
+        operationContext.ensureActive()
         destDir.mkdirs()
         val destCanonical = destDir.canonicalPath
         var entryCount = 0
@@ -46,7 +48,7 @@ object ArchiveUtils {
         ).use { gzIn ->
             TarArchiveInputStream(gzIn).use { tarIn ->
                 while (true) {
-                    coroutineContext.ensureActive()
+                    operationContext.ensureActive()
                     val entry: TarArchiveEntry = tarIn.nextEntry ?: break
 
                     // 경로 정규화
@@ -153,7 +155,7 @@ object ArchiveUtils {
         }
 
         onProgress(entryCount)
-        entryCount
+        return entryCount
     }
 
     /**

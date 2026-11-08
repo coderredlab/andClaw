@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.activity.ComponentActivity
@@ -47,6 +49,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.compose.rememberNavController
 import com.coderred.andclaw.auth.OpenRouterAuth
 import com.coderred.andclaw.proroot.BundleUpdateOutcome
+import com.coderred.andclaw.proroot.BundleUpdateFailureType
+import com.coderred.andclaw.proroot.ExecutionRuntime
+import com.coderred.andclaw.proroot.OpenClawCleanupException
+import com.coderred.andclaw.proroot.StartupCommandTerminationException
+import com.coderred.andclaw.receiver.GatewayWatchdogReceiver
 import com.coderred.andclaw.data.GatewayStatus
 import com.coderred.andclaw.data.SetupStep
 import com.coderred.andclaw.ui.navigation.AndClawNavGraph
@@ -58,7 +65,9 @@ import com.google.android.play.core.review.ReviewManagerFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -80,6 +89,7 @@ private data class StartupOpenClawUpdatePrompt(
 private data class StartupOpenClawUpdateResult(
     val success: Boolean,
     val message: String,
+    val canRequestScopedRecovery: Boolean = false,
 )
 
 class MainActivity : ComponentActivity() {
@@ -144,6 +154,7 @@ class MainActivity : ComponentActivity() {
                     var startupOpenClawUpdateResult by remember {
                         mutableStateOf<StartupOpenClawUpdateResult?>(null)
                     }
+                    var showScopedRecoveryConfirmation by remember { mutableStateOf(false) }
                     var hasCompletedOpenClawUpdatePromptCheck by remember(isSetupComplete, isOnboardingComplete) {
                         mutableStateOf(false)
                     }
@@ -196,11 +207,28 @@ class MainActivity : ComponentActivity() {
                             }
                             if (result.outcome == BundleUpdateOutcome.FAILED) {
                                 Log.e("MainActivity", "Bundle update policy run failed: ${result.errorMessage}")
+                                startupOpenClawUpdateResult = StartupOpenClawUpdateResult(
+                                    success = false,
+                                    message = result.errorMessage ?: getString(R.string.dashboard_update_action_failed),
+                                    canRequestScopedRecovery = result.cleanupFailure?.canRequestScopedRecovery == true,
+                                )
+                            } else if (result.failure?.lastFailureType == BundleUpdateFailureType.MANAGED_CLEANUP.name) {
+                                startupOpenClawUpdateResult = StartupOpenClawUpdateResult(
+                                    success = false,
+                                    message = result.failure?.lastError ?: getString(R.string.dashboard_update_action_failed),
+                                    canRequestScopedRecovery = app.prorootManager.currentRuntime == ExecutionRuntime.PROROOT,
+                                )
                             }
                         } catch (error: CancellationException) {
                             throw error
                         } catch (error: Exception) {
                             Log.e("MainActivity", "Failed to update bundled assets on startup", error)
+                            startupOpenClawUpdateResult = StartupOpenClawUpdateResult(
+                                success = false,
+                                message = error.message ?: getString(R.string.dashboard_update_action_failed),
+                                canRequestScopedRecovery = (error as? OpenClawCleanupException)
+                                    ?.failure?.canRequestScopedRecovery == true,
+                            )
                         }
 
                         startupUpdateStatus = StartupBundleUpdateStatus.DONE
@@ -211,11 +239,14 @@ class MainActivity : ComponentActivity() {
                         isOnboardingComplete,
                         startupUpdateStatus,
                         startupOpenClawUpdateRunning,
+                        startupOpenClawUpdateResult,
+                        showScopedRecoveryConfirmation,
                     ) {
                         if (!isSetupComplete || !isOnboardingComplete) return@LaunchedEffect
                         if (startupUpdateStatus != StartupBundleUpdateStatus.DONE) return@LaunchedEffect
                         if (startupOpenClawUpdateRunning) return@LaunchedEffect
                         if (hasCheckedOpenClawUpdatePrompt) return@LaunchedEffect
+                        if (startupOpenClawUpdateResult != null || showScopedRecoveryConfirmation) return@LaunchedEffect
                         hasCheckedOpenClawUpdatePrompt = true
                         hasCompletedOpenClawUpdatePromptCheck = false
 
@@ -432,7 +463,42 @@ class MainActivity : ComponentActivity() {
                     }
 
                     val openClawUpdateResult = startupOpenClawUpdateResult
-                    if (openClawUpdateResult != null) {
+                    if (showScopedRecoveryConfirmation) {
+                        AlertDialog(
+                            onDismissRequest = { showScopedRecoveryConfirmation = false },
+                            title = { Text(stringResource(R.string.openclaw_scoped_recovery_action)) },
+                            text = {
+                                Text(
+                                    stringResource(R.string.openclaw_scoped_recovery_confirmation),
+                                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    showScopedRecoveryConfirmation = false
+                                    startupOpenClawUpdateResult = null
+                                    scope.launch {
+                                        startupOpenClawUpdateRunning = true
+                                        try {
+                                            startupOpenClawUpdateResult = withContext(Dispatchers.IO) {
+                                                runStartupOpenClawUpdate(app, confirmedScopedRecovery = true)
+                                            }
+                                        } finally {
+                                            startupOpenClawUpdateRunning = false
+                                        }
+                                    }
+                                }) {
+                                    Text(stringResource(R.string.openclaw_scoped_recovery_confirm))
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showScopedRecoveryConfirmation = false }) {
+                                    Text(stringResource(android.R.string.cancel))
+                                }
+                            },
+                        )
+                    }
+                    if (openClawUpdateResult != null && !showScopedRecoveryConfirmation) {
                         AlertDialog(
                             onDismissRequest = { startupOpenClawUpdateResult = null },
                             title = {
@@ -445,11 +511,33 @@ class MainActivity : ComponentActivity() {
                                 )
                             },
                             text = {
-                                Text(openClawUpdateResult.message)
+                                Text(
+                                    openClawUpdateResult.message,
+                                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                                )
                             },
                             confirmButton = {
-                                TextButton(onClick = { startupOpenClawUpdateResult = null }) {
-                                    Text(stringResource(android.R.string.ok))
+                                TextButton(onClick = {
+                                    if (openClawUpdateResult.canRequestScopedRecovery) {
+                                        showScopedRecoveryConfirmation = true
+                                    } else {
+                                        startupOpenClawUpdateResult = null
+                                    }
+                                }) {
+                                    Text(stringResource(
+                                        if (openClawUpdateResult.canRequestScopedRecovery) {
+                                            R.string.openclaw_scoped_recovery_action
+                                        } else {
+                                            android.R.string.ok
+                                        },
+                                    ))
+                                }
+                            },
+                            dismissButton = {
+                                if (openClawUpdateResult.canRequestScopedRecovery) {
+                                    TextButton(onClick = { startupOpenClawUpdateResult = null }) {
+                                        Text(stringResource(android.R.string.cancel))
+                                    }
                                 }
                             },
                         )
@@ -558,13 +646,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun runStartupOpenClawUpdate(app: AndClawApp): StartupOpenClawUpdateResult {
+    private suspend fun runStartupOpenClawUpdate(
+        app: AndClawApp,
+        confirmedScopedRecovery: Boolean = false,
+    ): StartupOpenClawUpdateResult {
         val wasGatewayActive = app.processManager.gatewayState.value.status.let { status ->
             status == GatewayStatus.RUNNING || status == GatewayStatus.STARTING
         }
+        var mayRestoreGateway = !confirmedScopedRecovery
+        val restoreStopGeneration = app.processManager.currentStopRequestGeneration()
 
         return try {
-            if (wasGatewayActive) {
+            if (!confirmedScopedRecovery && wasGatewayActive) {
                 GatewayService.stop(this, source = "main_activity:startup_update_stop")
                 val stopped = waitForGatewayStopped(app)
                 if (!stopped) {
@@ -575,20 +668,41 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            app.setupManager.runOpenClawManualSync()
+            if (confirmedScopedRecovery) {
+                app.processManager.withConfirmedScopedEngineRecovery(
+                    survivorMetadata = app.preferencesManager.getGatewaySurvivorMetadata(),
+                    beforeStop = {
+                        app.preferencesManager.setGatewayWasRunning(false)
+                        GatewayWatchdogReceiver.cancel(this@MainActivity)
+                    },
+                ) { authorization ->
+                    mayRestoreGateway = true
+                    app.setupManager.runOpenClawManualSync(scopedRecovery = authorization)
+                }
+            } else {
+                app.setupManager.runOpenClawManualSync()
+            }
             StartupOpenClawUpdateResult(
                 success = true,
                 message = getString(R.string.dashboard_update_action_done),
             )
         } catch (error: Exception) {
+            if (error is StartupCommandTerminationException) mayRestoreGateway = false
+            if (error is CancellationException) {
+                mayRestoreGateway = false
+                throw error
+            }
             StartupOpenClawUpdateResult(
                 success = false,
                 message = error.message ?: getString(R.string.dashboard_update_action_failed),
+                canRequestScopedRecovery = (error as? OpenClawCleanupException)
+                    ?.failure?.canRequestScopedRecovery == true,
             )
         } finally {
             restoreGatewayIfNeeded(
                 app = app,
-                shouldRestore = wasGatewayActive,
+                shouldRestore = wasGatewayActive && mayRestoreGateway,
+                expectedStopRequestGeneration = restoreStopGeneration.takeIf { confirmedScopedRecovery },
             )
         }
     }
@@ -597,7 +711,7 @@ class MainActivity : ComponentActivity() {
         val startAt = System.currentTimeMillis()
         while (System.currentTimeMillis() - startAt < timeoutMs) {
             val status = app.processManager.gatewayState.value.status
-            if (status == GatewayStatus.STOPPED || status == GatewayStatus.ERROR) {
+            if (status == GatewayStatus.STOPPED) {
                 return true
             }
             delay(250)
@@ -605,16 +719,24 @@ class MainActivity : ComponentActivity() {
         return false
     }
 
-    private suspend fun restoreGatewayIfNeeded(
+    internal suspend fun restoreGatewayIfNeeded(
         app: AndClawApp,
         shouldRestore: Boolean,
         timeoutMs: Long = 10_000L,
+        expectedStopRequestGeneration: Long? = null,
     ) {
         if (!shouldRestore) return
+        currentCoroutineContext().ensureActive()
+        if (expectedStopRequestGeneration != null &&
+            !app.processManager.isServiceStartupAllowed(expectedStopRequestGeneration)
+        ) return
 
         var startRequested = false
         val startAt = System.currentTimeMillis()
         while (System.currentTimeMillis() - startAt < timeoutMs) {
+            if (expectedStopRequestGeneration != null &&
+                !app.processManager.isServiceStartupAllowed(expectedStopRequestGeneration)
+            ) return
             when (app.processManager.gatewayState.value.status) {
                 GatewayStatus.RUNNING,
                 GatewayStatus.STARTING,
@@ -624,7 +746,15 @@ class MainActivity : ComponentActivity() {
                 GatewayStatus.ERROR,
                 -> {
                     if (!startRequested) {
-                        GatewayService.start(this, source = "main_activity:startup_update_restore")
+                        currentCoroutineContext().ensureActive()
+                        if (expectedStopRequestGeneration != null &&
+                            !app.processManager.isServiceStartupAllowed(expectedStopRequestGeneration)
+                        ) return
+                        GatewayService.start(
+                            this,
+                            source = "main_activity:startup_update_restore",
+                            expectedStopRequestGeneration = expectedStopRequestGeneration,
+                        )
                         startRequested = true
                     }
                     delay(250)
@@ -634,7 +764,15 @@ class MainActivity : ComponentActivity() {
 
         val status = app.processManager.gatewayState.value.status
         if (status != GatewayStatus.RUNNING && status != GatewayStatus.STARTING) {
-            GatewayService.start(this, source = "main_activity:startup_update_restore")
+            currentCoroutineContext().ensureActive()
+            if (expectedStopRequestGeneration != null &&
+                !app.processManager.isServiceStartupAllowed(expectedStopRequestGeneration)
+            ) return
+            GatewayService.start(
+                this,
+                source = "main_activity:startup_update_restore",
+                expectedStopRequestGeneration = expectedStopRequestGeneration,
+            )
         }
     }
 }

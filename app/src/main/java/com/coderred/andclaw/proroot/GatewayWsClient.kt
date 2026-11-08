@@ -1,14 +1,18 @@
 package com.coderred.andclaw.proroot
 
+import android.system.Os
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -19,11 +23,21 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
-import kotlin.coroutines.resume
+
+internal fun isGatewayReadinessResponse(statusCode: Int, body: String): Boolean {
+    if (statusCode != 200) return false
+    return try {
+        val payload = JSONObject(body)
+        payload.opt("ready") == true && payload.optJSONArray("failing")?.length() == 0
+    } catch (_: org.json.JSONException) {
+        false
+    }
+}
 
 /**
  * 게이트웨이 WebSocket JSON-RPC 클라이언트.
@@ -88,8 +102,18 @@ class GatewayWsClient(
         .apply { if (usesTls) applyLoopbackTlsTrust() }
         .build()
 
-    private var ws: WebSocket? = null
-    private val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+    private class Connection {
+        val opened = CompletableDeferred<Boolean>()
+        // Published before newWebSocket(): this deferred also identifies the connection epoch.
+        val challenge = CompletableDeferred<String>()
+        val pendingRequests = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
+        var socket: WebSocket? = null
+        var handshakeJob: Job? = null
+    }
+
+    private val connectMutex = Mutex()
+    private val connectionLock = Any()
+    private var currentConnection: Connection? = null
     @Volatile
     private var lastCallErrorMessage: String? = null
     @Volatile
@@ -126,97 +150,182 @@ class GatewayWsClient(
     suspend fun connect(
         openTimeoutMs: Long = 10_000L,
         handshakeTimeoutMs: Long = 30_000L,
-    ): Boolean {
+    ): Boolean = connectMutex.withLock {
         val token = getAuthToken()
         Log.d(TAG, "connect: tokenPresent=${token.isNotBlank()}")
-        if (token.isBlank()) return false
+        if (token.isBlank()) return@withLock false
 
-        // WebSocket 연결
-        val connected = withTimeoutOrNull(openTimeoutMs.coerceAtLeast(250L)) {
-            suspendCancellableCoroutine { cont ->
-                val wsUrl = if (usesTls) "wss://127.0.0.1:18789" else "ws://127.0.0.1:18789"
-                val originUrl = if (usesTls) "https://localhost:18789" else "http://localhost:18789"
-                val request = Request.Builder()
-                    .url(wsUrl)
-                    .header("Origin", originUrl)
-                    .build()
-
-                Log.d(TAG, "connect: opening WebSocket to $wsUrl")
-                ws = client.newWebSocket(request, object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        Log.d(TAG, "connect: WebSocket opened")
-                        if (cont.isActive) cont.resume(true)
+        close()
+        val connection = Connection()
+        synchronized(connectionLock) {
+            currentConnection = connection
+        }
+        var authenticated = false
+        try {
+            val wsUrl = if (usesTls) "wss://127.0.0.1:18789" else "ws://127.0.0.1:18789"
+            val originUrl = if (usesTls) "https://localhost:18789" else "http://localhost:18789"
+            val request = Request.Builder()
+                .url(wsUrl)
+                .header("Origin", originUrl)
+                .build()
+            val socket = client.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    synchronized(connectionLock) {
+                        if (currentConnection?.challenge !== connection.challenge) return
+                        connection.socket = webSocket
+                        connection.opened.complete(true)
                     }
+                }
 
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        Log.d(TAG, "onMessage: ${text.take(200)}")
-                        handleMessage(text)
-                    }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    handleMessage(connection, text)
+                }
 
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        Log.e(TAG, "connect: WebSocket failure: ${t.message}", t)
-                        if (cont.isActive) cont.resume(false)
-                        // 모든 대기 중인 요청 실패 처리
-                        pendingRequests.values.forEach { deferred ->
-                            deferred.completeExceptionally(t)
-                        }
-                        pendingRequests.clear()
-                    }
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    closeConnection(connection, IOException("WebSocket connection failed"), cancel = true)
+                }
 
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        pendingRequests.values.forEach { deferred ->
-                            deferred.completeExceptionally(Exception("WebSocket closed: $reason"))
-                        }
-                        pendingRequests.clear()
-                    }
-                })
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    closeConnection(connection, IOException("WebSocket closing ($code)"))
+                }
 
-                cont.invokeOnCancellation { ws?.cancel() }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    closeConnection(connection, IOException("WebSocket closed ($code)"))
+                }
+            })
+            synchronized(connectionLock) {
+                if (currentConnection?.challenge === connection.challenge) {
+                    connection.socket = socket
+                } else {
+                    socket.cancel()
+                }
             }
-        } ?: false
+            val opened = withTimeoutOrNull(openTimeoutMs.coerceAtLeast(250L)) {
+                connection.opened.await()
+            } ?: false
+            if (!opened) return@withLock false
 
-        Log.d(TAG, "connect: WebSocket connected=$connected")
-        if (!connected) return false
-
-        // connect 핸드셰이크
-        Log.d(TAG, "connect: sending handshake")
-        val handshakeResult = try {
-            call(
-                "connect",
-                JSONObject().apply {
-                    put("minProtocol", GATEWAY_PROTOCOL_VERSION)
-                    put("maxProtocol", GATEWAY_PROTOCOL_VERSION)
-                    put("client", JSONObject().apply {
-                        put("id", "openclaw-control-ui")
-                        put("version", "dev")
-                        put("platform", "android")
-                        put("mode", "ui")
-                    })
-                    // Newer gateway builds require operator scopes for privileged RPCs
-                    // such as `web.login.start` (WhatsApp QR bootstrap).
-                    put("role", "operator")
-                    put("scopes", JSONArray().apply {
-                        put("operator.read")
-                        put("operator.write")
-                        put("operator.admin")
-                    })
-                    put("auth", JSONObject().apply {
-                        put("token", token)
-                    })
-                },
-                timeoutMs = handshakeTimeoutMs.coerceAtLeast(250L),
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "connect: handshake exception: ${e.message}", e)
-            null
+            val handshakeBudgetMs = handshakeTimeoutMs.coerceAtLeast(250L)
+            authenticated = supervisorScope {
+                val handshake = async(start = CoroutineStart.LAZY) {
+                    withTimeoutOrNull(handshakeBudgetMs) {
+                        val nonce = connection.challenge.await()
+                        val params = JSONObject().apply {
+                            put("minProtocol", GATEWAY_PROTOCOL_VERSION)
+                            put("maxProtocol", GATEWAY_PROTOCOL_VERSION)
+                            put("client", JSONObject().apply {
+                                put("id", "openclaw-control-ui")
+                                put("version", "dev")
+                                put("platform", "android")
+                                put("mode", "ui")
+                            })
+                            put("role", "operator")
+                            put("scopes", JSONArray().apply {
+                                put("operator.read")
+                                put("operator.write")
+                                put("operator.admin")
+                            })
+                            put("auth", JSONObject().put("token", token))
+                        }
+                        val device = createDeviceAuthProof(params, nonce, handshakeBudgetMs)
+                            ?: return@withTimeoutOrNull false
+                        params.put("device", device)
+                        callOnConnection(connection, "connect", params, handshakeBudgetMs) != null
+                    } == true
+                }
+                synchronized(connectionLock) {
+                    if (currentConnection?.challenge === connection.challenge) {
+                        connection.handshakeJob = handshake
+                    } else {
+                        handshake.cancel()
+                    }
+                }
+                try {
+                    handshake.await()
+                } catch (cancelled: CancellationException) {
+                    // close() cancels only this child; cancellation from our caller still propagates.
+                    currentCoroutineContext().ensureActive()
+                    false
+                } finally {
+                    synchronized(connectionLock) {
+                        connection.handshakeJob = null
+                    }
+                }
+            }
+            authenticated = authenticated && synchronized(connectionLock) {
+                currentConnection?.challenge === connection.challenge
+            }
+            authenticated
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (unconfirmed: StartupCommandTerminationException) {
+            throw unconfirmed
+        } catch (error: Exception) {
+            // Neither signing diagnostics nor connection parameters may expose the token.
+            Log.w(TAG, "connect: handshake failed (${error.javaClass.simpleName})")
+            false
+        } finally {
+            if (!authenticated) closeConnection(connection, cancel = true)
         }
+    }
 
-        Log.d(TAG, "connect: handshake result=${handshakeResult != null}")
-        if (handshakeResult == null) {
-            close()
-            return false
+    private suspend fun createDeviceAuthProof(
+        params: JSONObject,
+        nonce: String,
+        timeoutMs: Long,
+    ): JSONObject? = withContext(Dispatchers.IO) {
+        if (!hasNodeCompatPatchFile()) return@withContext null
+        val rootDirectory = File(prorootManager.rootfsDir, "root")
+        var script: File? = null
+        var request: File? = null
+        var terminationConfirmed = true
+        try {
+            script = File.createTempFile(".andclaw-gateway-device-", ".mjs", rootDirectory)
+            Os.chmod(script.absolutePath, 0x180) // 0600, before writing any content.
+            script.writeText(buildOpenClawGatewayDeviceAuthScript())
+            request = File.createTempFile(".andclaw-gateway-device-", ".json", rootDirectory)
+            Os.chmod(request.absolutePath, 0x180)
+            request.writeText(JSONObject().put("connect", params).put("nonce", nonce).toString())
+            coroutineContext.ensureActive()
+            val lifetime = StartupCommandLifetime().apply {
+                bindJob(checkNotNull(coroutineContext[Job]))
+            }
+            val result = prorootManager.executeWithResult(
+                command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
+                    "${ProrootManager.OPENCLAW_NODE_BIN} '/root/${script.name}' '/root/${request.name}'",
+                timeoutMs = timeoutMs,
+                captureViaTempFile = true,
+                startupLifetime = lifetime,
+            ) ?: return@withContext null
+            if (result.timedOut || result.exitCode != 0) return@withContext null
+            parseDeviceAuthProofFromOutput(result.output, nonce)
+        } catch (unconfirmed: StartupCommandTerminationException) {
+            terminationConfirmed = false
+            throw unconfirmed
+        } finally {
+            if (terminationConfirmed) {
+                request?.delete()
+                script?.delete()
+            }
         }
-        return true
+    }
+
+    internal fun parseDeviceAuthProofFromOutput(output: String, nonce: String): JSONObject? {
+        val device = parseJsonObjectFromOutput(output)?.optJSONObject("device") ?: return null
+        val id = device.opt("id") as? String ?: return null
+        val publicKey = device.opt("publicKey") as? String ?: return null
+        val signature = device.opt("signature") as? String ?: return null
+        val signedAt = device.opt("signedAt")
+        if (id.isBlank() || publicKey.isBlank() || signature.isBlank() || nonce.isBlank() ||
+            device.opt("nonce") != nonce ||
+            (signedAt !is Long && signedAt !is Int) || (signedAt as Number).toLong() <= 0L
+        ) return null
+        return JSONObject()
+            .put("id", id)
+            .put("publicKey", publicKey)
+            .put("signature", signature)
+            .put("signedAt", signedAt)
+            .put("nonce", nonce)
     }
 
     suspend fun probeGatewayHealth(timeoutMs: Long = 8_000L): Boolean {
@@ -233,6 +342,26 @@ class GatewayWsClient(
             false
         }
     }
+
+    internal suspend fun probeGatewayReadiness(authToken: String, timeoutMs: Long): Boolean =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url(if (usesTls) "https://127.0.0.1:18789/readyz" else "http://127.0.0.1:18789/readyz")
+                .apply {
+                    if (authToken.isNotBlank()) header("Authorization", "Bearer $authToken")
+                }
+                .build()
+            val call = client.newCall(request)
+            call.timeout().timeout(timeoutMs.coerceIn(1L, 20_000L), TimeUnit.MILLISECONDS)
+            try {
+                call.execute().use { response ->
+                    response.code == 200 &&
+                        isGatewayReadinessResponse(response.code, response.body?.string().orEmpty())
+                }
+            } catch (_: IOException) {
+                false
+            }
+        }
 
     private fun probeGatewayHealthViaHttp(timeoutMs: Long): Boolean {
         val token = readGatewayAuthToken()
@@ -283,34 +412,58 @@ class GatewayWsClient(
         params: JSONObject = JSONObject(),
         timeoutMs: Long = 30_000L,
     ): JSONObject? {
-        lastCallErrorMessage = null
-        lastCallGatewayMessage = null
-        val socket = ws ?: run {
+        val connection = synchronized(connectionLock) { currentConnection }
+        if (connection == null) {
             lastCallErrorMessage = "WebSocket not connected"
             return null
         }
+        return callOnConnection(connection, method, params, timeoutMs)
+    }
+
+    private suspend fun callOnConnection(
+        connection: Connection,
+        method: String,
+        params: JSONObject,
+        timeoutMs: Long,
+    ): JSONObject? {
+        lastCallErrorMessage = null
+        lastCallGatewayMessage = null
         val id = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<JSONObject>()
-        pendingRequests[id] = deferred
-
         val request = JSONObject().apply {
             put("type", "req")
             put("id", id)
             put("method", method)
             put("params", params)
         }
-
-        socket.send(request.toString())
-
-        return try {
-            withTimeout(timeoutMs) {
-                deferred.await()
+        val sent = synchronized(connectionLock) {
+            val socket = connection.socket
+            if (currentConnection?.challenge !== connection.challenge || socket == null) {
+                false
+            } else {
+                connection.pendingRequests[id] = deferred
+                socket.send(request.toString())
             }
-        } catch (e: Exception) {
-            lastCallErrorMessage = e.message
-            Log.w(TAG, "call($method) failed: ${e.message}")
-            pendingRequests.remove(id)
+        }
+        if (!sent) {
+            synchronized(connectionLock) { connection.pendingRequests.remove(id) }
+            lastCallErrorMessage = "WebSocket not connected"
+            return null
+        }
+        return try {
+            withTimeoutOrNull(timeoutMs) {
+                deferred.await()
+            }.also {
+                if (it == null) lastCallErrorMessage = "WebSocket request timed out"
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            lastCallErrorMessage = error.message
+            Log.w(TAG, "call($method) failed: ${error.message}")
             null
+        } finally {
+            synchronized(connectionLock) { connection.pendingRequests.remove(id) }
         }
     }
 
@@ -326,7 +479,7 @@ class GatewayWsClient(
         // WebSocket이 이미 연결되어 있으면 사용, 아니면 CLI로 직행.
         // 새 WebSocket 연결은 시도하지 않는다 — connect()는 QR 플로우 등
         // 장기 세션에서 호출자가 명시적으로 수행한다.
-        if (ws != null) {
+        if (synchronized(connectionLock) { currentConnection?.socket != null }) {
             val result = call(method, params, timeoutMs)
             if (result != null) return result
         }
@@ -591,33 +744,60 @@ class GatewayWsClient(
      * WebSocket 연결을 닫는다.
      */
     fun close() {
-        ws?.close(1000, "Client closing")
-        ws = null
-        pendingRequests.values.forEach { deferred ->
-            deferred.completeExceptionally(Exception("Client closed"))
-        }
-        pendingRequests.clear()
+        val connection = synchronized(connectionLock) { currentConnection } ?: return
+        closeConnection(connection)
     }
 
-    private fun handleMessage(text: String) {
+    private fun closeConnection(
+        connection: Connection,
+        error: IOException = IOException("Client closed"),
+        cancel: Boolean = false,
+    ) {
+        var handshakeJob: Job? = null
+        val socket = synchronized(connectionLock) {
+            if (currentConnection?.challenge !== connection.challenge) return
+            currentConnection = null
+            handshakeJob = connection.handshakeJob
+            connection.opened.complete(false)
+            connection.challenge.completeExceptionally(error)
+            connection.pendingRequests.values.forEach { it.completeExceptionally(error) }
+            connection.pendingRequests.clear()
+            connection.socket
+        }
+        handshakeJob?.cancel()
+        if (cancel) socket?.cancel() else socket?.close(1000, "Client closing")
+    }
+
+    private fun handleMessage(connection: Connection, text: String) {
         try {
             val json = JSONObject(text)
-            when (json.optString("type")) {
-                "res" -> {
-                    val id = json.optString("id")
-                    val deferred = pendingRequests.remove(id) ?: return
-                    val ok = json.optBoolean("ok", false)
-                    if (ok) {
-                        deferred.complete(json.optJSONObject("payload") ?: JSONObject())
-                    } else {
-                        val error = json.optJSONObject("error")?.optString("message") ?: "Unknown error"
-                        deferred.completeExceptionally(Exception(error))
+            synchronized(connectionLock) {
+                if (currentConnection?.challenge !== connection.challenge) return
+                when (json.optString("type")) {
+                    "event" -> if (json.optString("event") == "connect.challenge") {
+                        val nonce = json.optJSONObject("payload")?.opt("nonce") as? String
+                        if (nonce.isNullOrBlank()) {
+                            connection.challenge.completeExceptionally(
+                                IOException("Gateway device challenge is missing a nonce"),
+                            )
+                        } else {
+                            connection.challenge.complete(nonce)
+                        }
+                    }
+                    "res" -> {
+                        val id = json.optString("id")
+                        val deferred = connection.pendingRequests.remove(id) ?: return
+                        if (json.optBoolean("ok", false)) {
+                            deferred.complete(json.optJSONObject("payload") ?: JSONObject())
+                        } else {
+                            val error = json.optJSONObject("error")?.optString("message") ?: "Unknown error"
+                            deferred.completeExceptionally(IOException(error))
+                        }
                     }
                 }
-                // 이벤트는 현재 무시 (필요 시 확장 가능)
             }
         } catch (_: Exception) {
-            // 잘못된 JSON은 무시
+            // Malformed JSON cannot advance a handshake.
         }
     }
 
@@ -876,7 +1056,7 @@ class GatewayWsClient(
         val process = try {
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
             pb.environment().putAll(env)
-            pb.start()
+            prorootManager.startNativeProcess(pb)
         } catch (_: Exception) {
             return@withContext null
         }

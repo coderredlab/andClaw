@@ -38,21 +38,53 @@ class StartupCommandLifetime internal constructor() {
         }
     }
 
-    internal fun launch(builder: ProcessBuilder, receipt: File): SupervisedCommand = synchronized(lock) {
-        ensureActive()
-        check(command == null) { "Previous startup command termination is unconfirmed." }
-        SupervisedCommand(builder.start(), receipt).also { command = it }
+    internal fun launch(
+        builder: ProcessBuilder,
+        receipt: File,
+        filesDirectory: File = checkNotNull(receipt.parentFile),
+    ): SupervisedCommand = NativeLaunchAdmission.withAdmission(filesDirectory) {
+        synchronized(lock) {
+            ensureActive()
+            check(command == null) { "Previous startup command termination is unconfirmed." }
+            val kernelLease = if (StartupKernelLease.isReceipt(receipt)) {
+                StartupKernelLease.open(builder.command().first(), filesDirectory, receipt)
+            } else null
+            try {
+                SupervisedCommand(
+                    NativeLaunchAdmission.start(builder, filesDirectory), receipt, filesDirectory, kernelLease,
+                ).also { command = it }
+            } catch (failure: Throwable) {
+                kernelLease?.close()
+                throw failure
+            }
+        }
     }
 
     internal fun release(finished: SupervisedCommand): Boolean {
-        synchronized(lock) {
-            if (command !== finished) return true
-            if (!finished.terminationConfirmed()) return false
-            command = null
-            lock.notifyAll()
+        return try {
+            finished.withAdmission {
+                if (synchronized(lock) { command !== finished }) return@withAdmission true
+                // Launch takes admission before the generation monitor: keep that order
+                // and never hold the generation monitor while waiting for kernel proof.
+                if (!finished.terminationConfirmed()) return@withAdmission false
+                synchronized(lock) {
+                    if (command === finished) {
+                        command = null
+                        lock.notifyAll()
+                    }
+                }
+                if (!StartupKernelLease.isReceipt(finished.receipt)) finished.receipt.delete()
+                true
+            }
+        } catch (failure: Throwable) {
+            synchronized(lock) {
+                if (command === finished) {
+                    cancelled = true
+                    terminationUnconfirmed = true
+                }
+            }
+            throw failure
         }
-        finished.receipt.delete()
-        return true
     }
 
     internal fun invalidate() = synchronized(lock) { cancelled = true }
@@ -101,8 +133,17 @@ class StartupCommandLifetime internal constructor() {
     internal fun isQuiescent(): Boolean = synchronized(lock) { !working && command == null }
 }
 
-internal class SupervisedCommand(val process: Process, val receipt: File) {
+internal class SupervisedCommand(
+    val process: Process,
+    val receipt: File,
+    private val filesDirectory: File? = null,
+    private val kernelLease: StartupKernelLease.Owned? = null,
+) {
+    private var kernelRetired = false
     private val receiptBuffer = ByteArray(96)
+
+    fun <T> withAdmission(action: () -> T): T =
+        NativeLaunchAdmission.withAdmission(filesDirectory ?: checkNotNull(receipt.parentFile), action)
 
     @Synchronized
     private fun receiptText(): String = runCatching {
@@ -113,24 +154,35 @@ internal class SupervisedCommand(val process: Process, val receipt: File) {
         }
     }.getOrDefault("")
 
-    fun terminationConfirmed(): Boolean {
-        if (!process.waitFor(0, TimeUnit.MILLISECONDS)) return false
-        return StartupCommandRecovery.parseCompletion(receiptText()) == process.exitValue()
+    fun terminationConfirmed(): Boolean = withAdmission {
+        synchronized(this) {
+            if (!process.waitFor(0, TimeUnit.MILLISECONDS)) return@synchronized false
+            if (StartupKernelLease.isReceipt(receipt)) {
+                if (kernelRetired) return@synchronized true
+                val owned = kernelLease ?: return@synchronized false
+                kernelRetired = owned.retire()
+                return@synchronized kernelRetired
+            }
+            StartupCommandRecovery.parseCompletion(receiptText()) == process.exitValue()
+        }
     }
 
-    @Synchronized
-    fun terminate(): Boolean {
-        if (terminationConfirmed()) return true
-        val readyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-        while (process.isAlive && !receiptText().startsWith("ready-v1\n")) {
-            if (System.nanoTime() >= readyDeadline) return false
-            process.waitFor(25, TimeUnit.MILLISECONDS)
+    fun terminate(): Boolean = withAdmission {
+        synchronized(this) {
+            if (terminationConfirmed()) return@synchronized true
+            val readyDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (process.isAlive && !receiptText().let {
+                    it.startsWith("ready-v1\n") || it.startsWith(StartupKernelLease.READY)
+                }) {
+                if (System.nanoTime() >= readyDeadline) return@synchronized false
+                process.waitFor(25, TimeUnit.MILLISECONDS)
+            }
+            if (!process.isAlive) return@synchronized terminationConfirmed()
+            // TERM requests native escalation/adoption. Supervisor death alone
+            // is never tree proof; v2 additionally requires its kernel lease.
+            process.destroy()
+            process.waitFor(5_000, TimeUnit.MILLISECONDS)
+            terminationConfirmed()
         }
-        if (!process.isAlive) return terminationConfirmed()
-        // Native owns escalation and detached descendant adoption. Killing this
-        // supervisor forcibly would discard the only proof of writer ownership.
-        process.destroy()
-        process.waitFor(5_000, TimeUnit.MILLISECONDS)
-        return terminationConfirmed()
     }
 }

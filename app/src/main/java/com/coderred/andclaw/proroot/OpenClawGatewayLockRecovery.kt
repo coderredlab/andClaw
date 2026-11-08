@@ -200,8 +200,8 @@ if (!Number.isSafeInteger(proof.uid) || proof.uid <= 0 || process.getuid?.() !==
   throw new Error("Gateway lock recovery proof does not match native identity");
 }
 const gateway = await matchingFunctions(/^gateway-lock-[^/]+\.mjs$/, ["resolveGatewayLockPaths"]);
-const owners = await matchingFunctions(/^gateway-state-owner-[^/]+\.mjs$/,
-  ["resolveGatewayStateOwnerPath", "parseGatewayLockPayload"]);
+const owners = await matchingFunctions(/^gateway-state-owner-[^/]+\.mjs$/, ["resolveGatewayStateOwnerPath"]);
+const records = await matchingFunctions(/^gateway-state-owner-record-[^/]+\.mjs$/, ["parseGatewayLockPayload"]);
 const fileLock = await matchingFunctions(/^file-lock-manager-[^/]+\.mjs$/, ["createFileLockManager"]);
 const { root: openRoot } = await import(pathToFileURL(path.join(
   DIST_DIR, "../node_modules/@openclaw/fs-safe/dist/root.js")).href);
@@ -283,7 +283,7 @@ function valid(payload, kind) {
     (payload.stateDir === undefined || payload.stateDir === STATE_DIR) &&
     (payload.ownerId === undefined || typeof payload.ownerId === "string" && payload.ownerId.length > 0) &&
     (kind !== "state-owner" || payload.stateDir === STATE_DIR && typeof payload.ownerId === "string") &&
-    isDeepStrictEqual(owners.parseGatewayLockPayload(JSON.stringify(payload)), payload);
+    isDeepStrictEqual(records.parseGatewayLockPayload(JSON.stringify(payload)), payload);
 }
 function foreignOwner(pid) {
   if (!integer(pid, 2147483647) || pid === process.pid) return false;
@@ -372,8 +372,9 @@ try {
         ...options,
         assertBeforeMutation: () => {
           sdkAssertion?.();
-          // This assertion is synchronous. The shipped native Root performs its
-          // final descriptor identity check and unlink next, without an await.
+          // Keep this assertion synchronous before the SDK's chosen mutation
+          // route, including its pathname-unlink fallback. Retained-descriptor
+          // settlement is a separate ownership-checked release below.
           if (process.getuid?.() !== proof.uid ||
               !sameSnapshot(currentSnapshot(target), expected) ||
               !receipt && !foreignOwner(entry.payload.pid)) {
@@ -390,7 +391,7 @@ try {
       staleRecovery: "remove-if-unchanged",
       payload: () => ({ pid: process.pid, ownerId: randomUUID(), createdAt: new Date().toISOString(),
         configPath: CONFIG_PATH, stateDir: STATE_DIR, role: "sqlite-maintenance", startTime: selfStartTime }),
-      parsePayload: raw => owners.parseGatewayLockPayload(raw),
+      parsePayload: raw => records.parseGatewayLockPayload(raw),
       shouldReclaim: candidateMatches,
       shouldRemoveStaleLock: candidate => {
         approved = candidate.raw === entry.raw && candidateMatches(candidate);

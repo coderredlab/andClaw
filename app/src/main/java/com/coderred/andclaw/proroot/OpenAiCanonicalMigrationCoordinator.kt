@@ -44,9 +44,10 @@ internal class OpenAiCanonicalMigrationCoordinator(
 
         val preferencesSnapshot = preferencesManager.getOpenAiMigrationPreferencesSnapshot()
         val inventory = credentialInventoryReader(rootfsDir, preferencesSnapshot.preferenceApiKey)
-        val inactiveWithoutOpenAiCredentials =
+        val inactiveWithoutUsableOpenAiCredentials =
             preferencesSnapshot.activeProvider.isNonOpenAiLaunchProvider() &&
-                !hasAnyOpenAiCredential(preferencesSnapshot.preferenceApiKey)
+                !inventory.hasUsableCodexOAuth &&
+                !inventory.hasUsableOpenAiApiKey
         val runtimeInspection = OpenAiCanonicalRuntimeState.inspect(
             rootfsDir = rootfsDir,
             hasUsableCodexCredential = inventory.hasUsableCodexOAuth,
@@ -63,7 +64,7 @@ internal class OpenAiCanonicalMigrationCoordinator(
             !hasLegacyActiveReference &&
             storedCanonicalMode != null &&
             (
-                inactiveWithoutOpenAiCredentials ||
+                inactiveWithoutUsableOpenAiCredentials ||
                     (
                         hasUsableCredential(inventory, storedCanonicalMode) &&
                             inventory.activeCredentialTypeHint.toConnectionMode() == storedCanonicalMode &&
@@ -95,7 +96,7 @@ internal class OpenAiCanonicalMigrationCoordinator(
             OpenAiConnectionMode.PLATFORM_API_KEY -> OpenClawAuthProfileStore.CredentialType.API_KEY
         }
 
-        val authResult = if (inactiveWithoutOpenAiCredentials) {
+        val authResult = if (inactiveWithoutUsableOpenAiCredentials) {
             OpenClawAuthProfileStore.MigrationResult(
                 changed = false,
                 activeCredentialType = null,
@@ -158,21 +159,6 @@ internal class OpenAiCanonicalMigrationCoordinator(
         val provider = this?.trim()?.lowercase().orEmpty()
         return provider.isNotEmpty() &&
             provider !in setOf("openai", "openai-codex", "codex", "codex-cli")
-    }
-
-    private fun hasAnyOpenAiCredential(preferenceApiKey: String?): Boolean {
-        if (!preferenceApiKey.isNullOrBlank()) return true
-        val snapshot = OpenClawAuthProfileStore.readRawSnapshot(rootfsDir)
-        return listOf(snapshot.sqliteStore, snapshot.jsonStore).any { store ->
-            val profiles = store?.optJSONObject("profiles") ?: return@any false
-            profiles.keys().asSequence().any { profileId ->
-                val credential = profiles.optJSONObject(profileId)
-                val provider = credential?.optString("provider")?.trim()?.lowercase().orEmpty()
-                profileId.trim().lowercase().let {
-                    it.startsWith("openai:") || it.startsWith("openai-codex:")
-                } || provider == "openai" || provider == "openai-codex"
-            }
-        }
     }
 
     private fun hasUsableCredential(

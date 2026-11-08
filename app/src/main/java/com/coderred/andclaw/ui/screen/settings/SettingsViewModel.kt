@@ -55,6 +55,9 @@ import com.coderred.andclaw.proroot.OpenClawModelCatalogReader
 import com.coderred.andclaw.proroot.ProcessManager
 import com.coderred.andclaw.proroot.ProrootManager
 import com.coderred.andclaw.proroot.WhatsAppLoginCoordinator
+import com.coderred.andclaw.proroot.OpenClawCleanupException
+import com.coderred.andclaw.proroot.StartupCommandTerminationException
+import com.coderred.andclaw.receiver.GatewayWatchdogReceiver
 import com.coderred.andclaw.service.GatewayService
 import com.coderred.andclaw.service.OpenAiConnectionTransitionPhase
 import com.coderred.andclaw.service.OpenAiConnectionTransitionFailure
@@ -67,7 +70,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -148,6 +153,7 @@ class SettingsViewModel(
     data class OpenClawUpdateResult(
         val success: Boolean,
         val output: String,
+        val canRequestScopedRecovery: Boolean = false,
     )
 
     data class OpenClawExtensionPruneResult(
@@ -1878,39 +1884,63 @@ class SettingsViewModel(
         }
     }
 
-    fun runOpenClawUpdate() {
+    fun runOpenClawUpdate(confirmedScopedRecovery: Boolean = false) {
+        if (confirmedScopedRecovery && _openClawUpdateResult.value?.canRequestScopedRecovery != true) return
         if (_isOpenClawUpdateRunning.value || _isRecoveryInstallRunning.value || _isDoctorFixRunning.value) return
         _isOpenClawUpdateRunning.value = true
         _openClawUpdateResult.value = null
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             val context = getApplication<Application>()
             val wasGatewayActive = processManager.gatewayState.value.status.let { status ->
                 status == GatewayStatus.RUNNING || status == GatewayStatus.STARTING
             }
+            var mayRestoreGateway = !confirmedScopedRecovery
+            val restoreStopGeneration = processManager.currentStopRequestGeneration()
             try {
-                if (wasGatewayActive) {
+                if (!confirmedScopedRecovery && wasGatewayActive) {
                     GatewayService.stop(context, source = "settings:openclaw_update_stop")
-                    val stopped = waitForGatewayStopped()
+                    val stopped = waitForGatewayStopped(allowErrorAsStopped = false)
                     if (!stopped) {
                         val status = processManager.gatewayState.value.status
                         throw IllegalStateException("Gateway stop timed out (status=$status). OpenClaw update aborted.")
                     }
                 }
-                setupManager.runOpenClawManualSync()
+                if (confirmedScopedRecovery) {
+                    processManager.withConfirmedScopedEngineRecovery(
+                        survivorMetadata = prefs.getGatewaySurvivorMetadata(),
+                        beforeStop = {
+                            prefs.setGatewayWasRunning(false)
+                            GatewayWatchdogReceiver.cancel(context)
+                        },
+                    ) { authorization ->
+                        mayRestoreGateway = true
+                        setupManager.runOpenClawManualSync(scopedRecovery = authorization)
+                    }
+                } else {
+                    setupManager.runOpenClawManualSync()
+                }
                 _openClawUpdateResult.value = OpenClawUpdateResult(
                     success = true,
                     output = context.getString(R.string.dashboard_update_action_done),
                 )
             } catch (error: Exception) {
+                if (error is StartupCommandTerminationException) mayRestoreGateway = false
+                if (error is CancellationException) {
+                    mayRestoreGateway = false
+                    throw error
+                }
                 _openClawUpdateResult.value = OpenClawUpdateResult(
                     success = false,
                     output = error.message
                         ?: getApplication<Application>().getString(R.string.dashboard_update_action_failed),
+                    canRequestScopedRecovery = (error as? OpenClawCleanupException)
+                        ?.failure?.canRequestScopedRecovery == true,
                 )
             } finally {
                 restoreGatewayIfNeeded(
                     context = context,
-                    shouldRestore = wasGatewayActive,
+                    shouldRestore = wasGatewayActive && mayRestoreGateway,
+                    expectedStopRequestGeneration = restoreStopGeneration.takeIf { confirmedScopedRecovery },
                 )
                 _isOpenClawUpdateRunning.value = false
                 refreshOpenClawUpdateInfo()
@@ -1937,11 +1967,19 @@ class SettingsViewModel(
         context: Context,
         shouldRestore: Boolean,
         timeoutMs: Long = 10_000L,
+        expectedStopRequestGeneration: Long? = null,
     ) {
         if (!shouldRestore) return
+        currentCoroutineContext().ensureActive()
+        if (expectedStopRequestGeneration != null &&
+            !processManager.isServiceStartupAllowed(expectedStopRequestGeneration)
+        ) return
 
         val startAt = System.currentTimeMillis()
         while (System.currentTimeMillis() - startAt < timeoutMs) {
+            if (expectedStopRequestGeneration != null &&
+                !processManager.isServiceStartupAllowed(expectedStopRequestGeneration)
+            ) return
             when (processManager.gatewayState.value.status) {
                 GatewayStatus.RUNNING,
                 GatewayStatus.STARTING,
@@ -1949,13 +1987,29 @@ class SettingsViewModel(
                 GatewayStatus.STOPPED,
                 GatewayStatus.ERROR,
                 -> {
-                    GatewayService.start(context, source = "settings:openclaw_update_restore")
+                    currentCoroutineContext().ensureActive()
+                    if (expectedStopRequestGeneration != null &&
+                        !processManager.isServiceStartupAllowed(expectedStopRequestGeneration)
+                    ) return
+                    GatewayService.start(
+                        context,
+                        source = "settings:openclaw_update_restore",
+                        expectedStopRequestGeneration = expectedStopRequestGeneration,
+                    )
                     return
                 }
                 GatewayStatus.STOPPING -> delay(250)
             }
         }
-        GatewayService.start(context, source = "settings:openclaw_update_restore")
+        currentCoroutineContext().ensureActive()
+        if (expectedStopRequestGeneration != null &&
+            !processManager.isServiceStartupAllowed(expectedStopRequestGeneration)
+        ) return
+        GatewayService.start(
+            context,
+            source = "settings:openclaw_update_restore",
+            expectedStopRequestGeneration = expectedStopRequestGeneration,
+        )
     }
 
     fun consumeOpenClawUpdateResult() {
@@ -2559,7 +2613,9 @@ class SettingsViewModel(
                 val sessionEntries = processManager.getSessionLogEntries()
                 val gatewayErrorMessage = processManager.gatewayState.value.errorMessage
                 val gatewayLogLines = processManager.logLines.value
-                val attachments = BugReportBundleBuilder.collectSupplementalRuntimeAttachments(prorootManager.rootfsDir)
+                val attachments = BugReportBundleBuilder.collectSupplementalRuntimeAttachments(
+                    prorootManager.rootfsDir, gatewayLogLines,
+                )
                 val metadata = BugReportBundleBuilder.collectMetadata(context)
                 val bundle = BugReportBundleBuilder.build(
                     sessionEntries = sessionEntries,

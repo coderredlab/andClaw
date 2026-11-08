@@ -345,6 +345,11 @@
     <string name="settings_ollama_host_address">호스트 주소</string>
     <string name="settings_ollama_docs_link">Ollama 문서 열기 →</string>
     <string name="settings_openclaw_update_action">OpenClaw 업데이트</string>
+    <string name="settings_openclaw_reinstall_action">OpenClaw 엔진 재설치</string>
+    <string name="settings_openclaw_reinstall_confirmation">앱에 포함된 OpenClaw 엔진만 다시 설치하시겠습니까?\n\n계정, 설정, 대화 및 작업 공간 파일은 보존됩니다. 설치 중에는 게이트웨이가 중지됩니다.</string>
+    <string name="openclaw_scoped_recovery_action">실패한 OpenClaw 업데이트 복구</string>
+    <string name="openclaw_scoped_recovery_confirm">범위 내 복구 후 다시 시도</string>
+    <string name="openclaw_scoped_recovery_confirmation">게이트웨이를 중지하고 이번에만 범위를 제한한 복구로 업데이트를 다시 시도하시겠습니까?\n\n앱이 관리하는 엔진 정리 경로의 고립된 하드링크 메타데이터 중, rootfs와 앱 전용 /dev/shm 바인드 안에 살아 있는 별칭이 없다고 확인된 경우만 복구합니다. 계정, 설정, 대화 및 작업 공간 파일은 삭제하지 않습니다.\n\n이 범위 밖으로 이동된 과거 링크의 보존은 보장할 수 없습니다. 살아 있는 별칭, 불완전한 조사, 동시 변경 또는 불확실한 소유권이 있으면 복구를 중단합니다. 이 허용은 이번 시도에만 적용됩니다.</string>
     <string name="settings_openclaw_update_running">OpenClaw 업데이트 중…</string>
     <string name="settings_openclaw_update_available_version">업데이트 가능: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">설치된 OpenClaw: %1$s</string>

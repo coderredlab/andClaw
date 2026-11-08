@@ -1,6 +1,6 @@
 package com.coderred.andclaw.data
 
-internal const val GATEWAY_STARTUP_PHASE_TIMEOUT_MS = 300_000L
+internal const val GATEWAY_STARTUP_PHASE_TIMEOUT_MS = 600_000L
 internal const val GATEWAY_STARTUP_MAX_TIMEOUT_MS = 2 * GATEWAY_STARTUP_PHASE_TIMEOUT_MS
 
 internal enum class GatewayStartupPhase {

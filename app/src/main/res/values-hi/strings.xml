@@ -335,6 +335,11 @@
     <string name="settings_ollama_host_address">होस्ट पता</string>
     <string name="settings_ollama_docs_link">Ollama दस्तावेज़ खोलें →</string>
     <string name="settings_openclaw_update_action">OpenClaw अपडेट करें</string>
+    <string name="settings_openclaw_reinstall_action">OpenClaw इंजन फिर से इंस्टॉल करें</string>
+    <string name="settings_openclaw_reinstall_confirmation">केवल ऐप के साथ दिया गया OpenClaw इंजन फिर से इंस्टॉल करें?\n\nखाते, सेटिंग, बातचीत और कार्यक्षेत्र की फ़ाइलें सुरक्षित रहेंगी। इंस्टॉलेशन के दौरान गेटवे बंद रहेगा।</string>
+    <string name="openclaw_scoped_recovery_action">विफल OpenClaw अपडेट की रिकवरी करें</string>
+    <string name="openclaw_scoped_recovery_confirm">सीमा में सुधार करके फिर प्रयास करें</string>
+    <string name="openclaw_scoped_recovery_confirmation">गेटवे रोककर एक बार के सीमित सुधार के साथ अपडेट फिर से करें?\n\nऐप द्वारा प्रबंधित इंजन सफाई डायरेक्टरी में केवल अनाथ हार्डलिंक मेटाडेटा सुधारा जा सकता है, जब यह साबित हो कि rootfs और ऐप के निजी /dev/shm बाइंड में उसका कोई सक्रिय उपनाम नहीं है। खाते, सेटिंग, बातचीत और कार्यक्षेत्र की फ़ाइलें नहीं मिटाई जातीं।\n\nइस सीमा से बाहर ले जाए गए पुराने लिंक के संरक्षण की गारंटी नहीं है। सक्रिय उपनाम, अधूरी जाँच, साथ में हो रहे बदलाव या अनिश्चित स्वामित्व मिलने पर सुधार रुक जाता है। यह अनुमति केवल इस प्रयास के लिए है।</string>
     <string name="settings_openclaw_update_running">OpenClaw अपडेट हो रहा है…</string>
     <string name="settings_openclaw_update_available_version">अपडेट उपलब्ध: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">इंस्टॉल किया गया OpenClaw: %1$s</string>

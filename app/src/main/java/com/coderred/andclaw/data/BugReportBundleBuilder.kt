@@ -60,7 +60,10 @@ data class BugReportSessionErrorEntry(
 )
 
 object BugReportBundleBuilder {
-    fun collectSupplementalRuntimeAttachments(rootfsDir: File): List<BugReportTextAttachment> {
+    fun collectSupplementalRuntimeAttachments(
+        rootfsDir: File,
+        gatewayLogLines: List<String>,
+    ): List<BugReportTextAttachment> {
         val fileAttachments = collectSupplementalRuntimeLogSpecs(rootfsDir).mapNotNull { spec ->
             val file = resolveSupplementalRuntimeFile(rootfsDir, spec) ?: return@mapNotNull null
             if (!file.isFile) return@mapNotNull null
@@ -76,7 +79,11 @@ object BugReportBundleBuilder {
                 content = diagnostic.json.toString(2) + "\n",
             )
         }
-        return fileAttachments + listOfNotNull(pluginStateAttachment) + collectOwnershipDiagnosticAttachments(rootfsDir)
+        val ownershipAttachments = collectOwnershipDiagnosticAttachments(rootfsDir)
+        val attachments = fileAttachments + listOfNotNull(pluginStateAttachment) + ownershipAttachments
+        val targets = selectHardlinkEvidenceTargets(gatewayLogLines, ownershipAttachments)
+        return if (targets.isEmpty()) attachments
+        else attachments + HardlinkOwnershipEvidence.collect(rootfsDir, targets)
     }
 
     fun sanitizeGatewayLogLines(gatewayLogLines: List<String>): List<String> {
@@ -487,6 +494,8 @@ private const val MAX_STABILITY_BYTES = 5 * 1024 * 1024
 private const val MAX_OWNERSHIP_ROW_BYTES = 16 * 1024
 private const val MAX_OWNERSHIP_ROWS = 200
 private const val MAX_DIAGNOSTIC_OUTPUT_BYTES = 128 * 1024
+private const val MAX_NATIVE_UNLINK_LOG_ROWS = 16
+private const val MAX_NATIVE_UNLINK_LOG_BYTES = 16 * 1024
 private const val MAX_DIAGNOSTIC_ARRAY_ITEMS = 1_024
 private const val MAX_DIAGNOSTIC_STRING_CHARS = 16 * 1024
 private const val MAX_DIAGNOSTIC_NODES = 100_000
@@ -576,17 +585,57 @@ private val WORKER_MEMORY_MISSING_REASONS = setOf("pending", "stale", "unavailab
 private val ERROR_CODE_FIELDS = listOf("code")
 private val OWNERSHIP_CLOCKS = setOf("epoch", "unknown")
 private const val NATIVE_OWNERSHIP_PREFIX = "[proroot-link-metadata] "
-private val NATIVE_OWNERSHIP_PHASES = setOf("wait", "acquired", "failed", "release")
+private val NATIVE_OWNERSHIP_PHASES = setOf("wait", "acquired", "failed", "release", "unlink-refused")
 private val NATIVE_OWNERSHIP_OPERATIONS = setOf(
     "alias", "membership", "link", "unlink", "rename_replace", "rename_move", "stat", "statx",
 )
 private val NATIVE_OWNERSHIP_NUMBERS = listOf("v", "pid", "tid", "lockFd", "monotonicNs", "durationNs", "code")
+private val NATIVE_UNLINK_IDENTITIES = listOf(
+    "targetDev", "targetIno", "targetNlink", "targetMode", "targetUid", "targetGid",
+    "descriptorDev", "descriptorIno", "memberCount",
+)
+private val NATIVE_UNLINK_STAGES = setOf(
+    "arguments", "translation", "target", "pinned", "legacy", "lock", "locked", "membership",
+    "census-directory", "census-entry", "census-descriptor", "census-anchor", "census-owner",
+    "orphan-storage", "orphan-descriptor", "orphan-anchor", "orphan-parent", "orphan-target",
+    "orphan-member-owner", "orphan-member-parent", "orphan-entry", "orphan-alias",
+    "orphan-final-descriptor", "indexed-storage", "indexed-member", "indexed-regular", "final-target",
+    "transaction-parent", "transaction-storage", "transaction-meta", "transaction-owner",
+    "transaction-alias", "transaction-survivor", "transaction-group", "transaction-index",
+    "transaction-publish", "transaction-commit", "transaction-finish", "kernel",
+)
+private val NATIVE_UNLINK_REASONS = setOf(
+    "invalid-path", "invalid-flags", "syscall", "identity", "helper", "malformed", "missing",
+    "owner-missing", "owner-conflict", "no-canonical-path", "unverified-identity", "wrong-parent",
+    "live-entry", "expected-alias", "reaching-alias", "no-survivor", "changed", "invalid-leaf",
+)
+private val NATIVE_UNLINK_STATUS = setOf("unknown", "yes", "no", "conflict")
+private val NATIVE_UNLINK_ENUMS = mapOf(
+    "revision" to setOf("unlink-refusal-v2"),
+    "stage" to NATIVE_UNLINK_STAGES,
+    "reason" to NATIVE_UNLINK_REASONS,
+    "origin" to setOf("guard", "kernel", "helper"),
+    "indexed" to NATIVE_UNLINK_STATUS,
+    "owner" to NATIVE_UNLINK_STATUS,
+    "parent" to NATIVE_UNLINK_STATUS + setOf("same", "different"),
+    "alias" to NATIVE_UNLINK_STATUS + setOf("expected", "reaching"),
+    "census" to NATIVE_UNLINK_STATUS + "complete",
+    "historyRole" to setOf("unknown", "anchor", "member"),
+    "historyKind" to setOf("unknown", "missing", "regular", "symlink", "directory", "other"),
+    "historyIdentity" to setOf("unknown", "target", "different"),
+    "historyPayload" to setOf("unknown", "expected", "different"),
+    "historyFollow" to setOf("unknown", "target", "different", "missing", "loop", "denied", "error"),
+    "historyProbe" to setOf(
+        "unknown", "observed", "parent-unverified", "stat-error", "readlink-error", "payload-error", "entry-changed",
+    ),
+)
 private val NATIVE_CHILD_EXIT = Regex("""^\[proroot] launcher: child exited with code (\d{1,3})$""")
 private val NATIVE_OWNERSHIP_PREFIX_BYTES = NATIVE_OWNERSHIP_PREFIX.toByteArray(StandardCharsets.US_ASCII)
 private val NATIVE_CHILD_EXIT_PREFIX_BYTES = "[proroot] launcher: child exited with code ".toByteArray(StandardCharsets.US_ASCII)
 // Unknown values are still strictly traversed/budgeted, but are not materialized in the report heap.
 private val DIAGNOSTIC_INPUT_FIELDS = (
     OWNERSHIP_NUMBERS + MEMORY_NUMBERS + STABILITY_EVENT_NUMBERS + NATIVE_OWNERSHIP_NUMBERS +
+        NATIVE_UNLINK_IDENTITIES + NATIVE_UNLINK_ENUMS.keys + "historyCode" +
         WORKER_MEMORY_FIELDS + listOf(
             "version", "event", "type", "generatedAt", "reason", "process", "uptimeMs", "error",
             "name", "message", "evidence", "shutdown", "step", "errors", "memoryPressure", "level",
@@ -605,7 +654,7 @@ private val DIAGNOSTIC_INPUT_FIELDS = (
         )
     ).toSet()
 
-private class DiagnosticCollectionFailure(val status: String) : Exception()
+internal class DiagnosticCollectionFailure(val status: String) : Exception()
 
 private fun collectOwnershipDiagnosticAttachments(rootfsDir: File): List<BugReportTextAttachment> {
     val attachments = ArrayList<BugReportTextAttachment>(MAX_OWNERSHIP_FILES + MAX_STABILITY_FILES + 1)
@@ -623,7 +672,7 @@ private fun collectOwnershipDiagnosticAttachments(rootfsDir: File): List<BugRepo
 }
 // The caller's framework-provided app-private parent is the trusted anchor. Canonicalize only
 // that prefix (Android may alias /data/user/0), then pin rootfs itself and every child nofollow.
-private fun openDiagnosticDirectory(rootfsDir: File, relativeComponents: List<String>): ParcelFileDescriptor? {
+internal fun openDiagnosticDirectory(rootfsDir: File, relativeComponents: List<String>): ParcelFileDescriptor? {
     val rootfs = rootfsDir.absoluteFile
     val namedRoot = try { Os.lstat(rootfs.path) } catch (error: ErrnoException) {
         if (error.errno == OsConstants.ENOENT) return null
@@ -635,23 +684,11 @@ private fun openDiagnosticDirectory(rootfsDir: File, relativeComponents: List<St
     val components = rootComponents + relativeComponents
     if (components.any { it == "." || it == ".." }) throw DiagnosticCollectionFailure("directory_refused")
     if (components.size > 64) throw DiagnosticCollectionFailure("directory_depth_limit")
-    val flags = DIAGNOSTIC_O_PATH or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC
-    fun openDirectory(path: String): ParcelFileDescriptor {
-        val descriptor = Os.open(path, flags, 0)
-        try {
-            if (!OsConstants.S_ISDIR(Os.fstat(descriptor).st_mode)) {
-                throw DiagnosticCollectionFailure("directory_refused")
-            }
-            return ParcelFileDescriptor.dup(descriptor)
-        } finally {
-            Os.close(descriptor)
-        }
-    }
-    var directory = openDirectory("/")
+    var directory = openPinnedDiagnosticDirectory("/")
     try {
         for (index in components.indices) {
             val component = components[index]
-            val next = openDirectory("/proc/self/fd/${directory.fd}/$component")
+            val next = openDiagnosticChildDirectory(directory, component)
             val previous = directory
             directory = next
             previous.close()
@@ -667,6 +704,26 @@ private fun openDiagnosticDirectory(rootfsDir: File, relativeComponents: List<St
         directory.close()
         if (error is ErrnoException && error.errno == OsConstants.ENOENT) return null
         throw DiagnosticCollectionFailure("directory_refused")
+    }
+}
+
+internal fun openDiagnosticChildDirectory(parent: ParcelFileDescriptor, name: String): ParcelFileDescriptor {
+    if (name.isEmpty() || name == "." || name == ".." || '/' in name || '\u0000' in name) {
+        throw DiagnosticCollectionFailure("directory_refused")
+    }
+    return openPinnedDiagnosticDirectory("/proc/self/fd/${parent.fd}/$name")
+}
+
+private fun openPinnedDiagnosticDirectory(path: String): ParcelFileDescriptor {
+    val flags = DIAGNOSTIC_O_PATH or OsConstants.O_NOFOLLOW or OsConstants.O_CLOEXEC
+    val descriptor = Os.open(path, flags, 0)
+    try {
+        if (!OsConstants.S_ISDIR(Os.fstat(descriptor).st_mode)) {
+            throw DiagnosticCollectionFailure("directory_refused")
+        }
+        return ParcelFileDescriptor.dup(descriptor)
+    } finally {
+        Os.close(descriptor)
     }
 }
 
@@ -821,7 +878,7 @@ private fun readDiagnosticBytes(
 
 // Strict token parsing with budgets before recursive construction, including unknown fields.
 // JSONObject(String) alone is permissive and can recurse without a depth bound.
-private fun parseDiagnosticJson(text: String): JSONObject {
+private fun parseDiagnosticJson(text: String, fields: Set<String> = DIAGNOSTIC_INPUT_FIELDS): JSONObject {
     try {
         JsonReader(StringReader(text)).use { reader ->
             reader.isLenient = false
@@ -838,7 +895,7 @@ private fun parseDiagnosticJson(text: String): JSONObject {
                             val key = reader.nextName()
                             if (key.length > MAX_DIAGNOSTIC_STRING_CHARS) throw DiagnosticCollectionFailure("json_string_limit")
                             if (!seenKeys.add(key)) throw DiagnosticCollectionFailure("invalid_json")
-                            val keep = retain && key in DIAGNOSTIC_INPUT_FIELDS
+                            val keep = retain && key in fields
                             val child = value(depth + 1, keep)
                             if (keep) result?.put(key, child)
                         }
@@ -1181,13 +1238,9 @@ private fun projectNativeOwnershipRows(bytes: ByteArray, result: JSONObject): St
         val projected = when {
             exit != null -> JSONObject().put("v", 1).put("event", "child-exit").put("exitCode", exit)
             line.startsWith(NATIVE_OWNERSHIP_PREFIX) -> {
-                val source = try { parseDiagnosticJson(line.removePrefix(NATIVE_OWNERSHIP_PREFIX)) }
+                val target = try { projectNativeOwnershipRow(line) }
                 catch (_: DiagnosticCollectionFailure) { invalid++; continue }
-                if ((source.opt("v") as? Number)?.toDouble() != 1.0) { rejected++; continue }
-                val target = diagnosticNumbers(source, NATIVE_OWNERSHIP_NUMBERS)
-                diagnosticEnum(source, target, "phase", NATIVE_OWNERSHIP_PHASES)
-                diagnosticEnum(source, target, "operation", NATIVE_OWNERSHIP_OPERATIONS)
-                if (!target.has("phase") || !target.has("operation")) { rejected++; continue }
+                if (target == null) { rejected++; continue }
                 target
             }
             else -> { rejected++; continue } // A recognized terminal prefix with an invalid code.
@@ -1206,10 +1259,202 @@ private fun projectNativeOwnershipRows(bytes: ByteArray, result: JSONObject): St
     return retained.joinToString("")
 }
 
+private fun projectNativeOwnershipRow(line: String): JSONObject? {
+    val source = parseDiagnosticJson(line.removePrefix(NATIVE_OWNERSHIP_PREFIX))
+    if ((source.opt("v") as? Number)?.toDouble() != 1.0) return null
+    val target = diagnosticNumbers(source, NATIVE_OWNERSHIP_NUMBERS)
+    diagnosticEnum(source, target, "phase", NATIVE_OWNERSHIP_PHASES)
+    diagnosticEnum(source, target, "operation", NATIVE_OWNERSHIP_OPERATIONS)
+    if (!target.has("phase") || !target.has("operation")) return null
+    if (target.optString("phase") == "unlink-refused") {
+        if (target.optString("operation") != "unlink") return null
+        for ((key, allowed) in NATIVE_UNLINK_ENUMS) {
+            diagnosticEnum(source, target, key, allowed)
+            if (!target.has(key)) return null
+        }
+        for (key in listOf("pid", "tid", "code")) {
+            val value = source.opt(key) as? Number ?: return null
+            val integer = value.toDouble()
+            val minimum = if (key == "code") -4095.0 else 1.0
+            val maximum = if (key == "code") -1.0 else Int.MAX_VALUE.toDouble()
+            if (!integer.isFinite() || integer % 1.0 != 0.0 || integer !in minimum..maximum) return null
+        }
+        if ((source.opt("code") as? Number)?.toDouble() != -116.0) return null
+        // The strict parser retains integer tokens as Long; fractions/exponents remain Double.
+        val historyCode = source.opt("historyCode") as? Long ?: return null
+        if (historyCode !in -4095L..0L) return null
+        target.put("historyCode", historyCode)
+        for (key in NATIVE_UNLINK_IDENTITIES) {
+            val value = source.opt(key) as? String ?: continue
+            if (value.length in 1..20 && value.all { it in '0'..'9' } && value.toULongOrNull() != null) {
+                target.put(key, value)
+            }
+        }
+    }
+    return target
+}
+
+/** The same private projection as bug-report native attachments, before SDK error-tail truncation. */
+internal fun projectNativeUnlinkRefusalRows(output: String): List<String> {
+    val retained = ArrayDeque<String>(MAX_NATIVE_UNLINK_LOG_ROWS)
+    var retainedBytes = 0
+    for (line in output.lineSequence()) {
+        if (!line.startsWith(NATIVE_OWNERSHIP_PREFIX) || line.length > MAX_OWNERSHIP_ROW_BYTES) continue
+        if (line.toByteArray(StandardCharsets.UTF_8).size > MAX_OWNERSHIP_ROW_BYTES) continue
+        val row = try { projectNativeOwnershipRow(line) }
+        catch (_: DiagnosticCollectionFailure) { continue }
+        if (row?.optString("phase") != "unlink-refused") continue
+        val projected = row.toString()
+        if (projected.length > MAX_NATIVE_UNLINK_LOG_BYTES) continue
+        while (retained.isNotEmpty() && (retained.size >= MAX_NATIVE_UNLINK_LOG_ROWS ||
+            retainedBytes + projected.length > MAX_NATIVE_UNLINK_LOG_BYTES)) {
+            retainedBytes -= retained.removeFirst().length
+        }
+        retained.addLast(projected)
+        retainedBytes += projected.length
+    }
+    return retained.toList()
+}
+
 private fun diagnosticBytesHavePrefix(bytes: ByteArray, start: Int, end: Int, prefix: ByteArray): Boolean {
     if (end - start < prefix.size) return false
     for (index in prefix.indices) {
         if (bytes[start + index] != prefix[index]) return false
     }
     return true
+}
+
+private const val LOCK_CAUSE_PREFIX = "[andClaw] OAuth lock cause diagnostics: "
+private const val LOCK_TARGET_PREFIX = "[andClaw] OAuth lock target diagnostics: "
+private const val LOCK_EVIDENCE_PHASE = "shared-schema-backup-admission"
+private val LOCK_SELECTOR_FIELDS = setOf(
+    "v", "pid", "phase", "coverage", "nodes", "id", "parent", "edge", "kind", "site", "scope",
+    "line", "column", "part", "parts", "files", "role", "dev", "ino", "evidence", "snapshotCoverage",
+)
+private val LOCK_EVIDENCE_COVERAGE = setOf("complete", "partial")
+private val LOCK_EVIDENCE_EDGES = setOf("cause", "error", "suppressed", "aggregate")
+
+/**
+ * Current-attempt correlation only, not proof of the earlier unlink's cause or alias absence.
+ * The append-log witness has no absolute event timestamp: this remains partial observational
+ * correlation, including possible PID reuse, never primary-cause proof or repair authority.
+ */
+internal fun selectHardlinkEvidenceTargets(
+    gatewayLogLines: List<String>,
+    attachments: List<BugReportTextAttachment>,
+): List<HardlinkEvidenceTarget> {
+    val start = gatewayLogLines.indexOfLast { it == GATEWAY_START_MARKER }
+    if (start < 0 || gatewayLogLines.size - start > 2_000) return emptyList()
+    var chars = 0
+    val causes = ArrayList<JSONObject>(1)
+    val parts = ArrayList<JSONObject>(4)
+    fun parseRow(line: String, prefix: String): JSONObject {
+        if (line.length > 1_700 || line.toByteArray(StandardCharsets.UTF_8).size > 1_700) {
+            throw DiagnosticCollectionFailure("input_byte_limit")
+        }
+        return parseDiagnosticJson(line.removePrefix(prefix), LOCK_SELECTOR_FIELDS)
+    }
+    try {
+        for (index in start + 1 until gatewayLogLines.size) {
+            val line = gatewayLogLines[index]
+            chars += line.length.coerceAtMost(524_289)
+            if (chars > 524_288) return emptyList()
+            when {
+                line.startsWith(LOCK_CAUSE_PREFIX) -> {
+                    if (causes.isNotEmpty()) return emptyList()
+                    causes += parseRow(line, LOCK_CAUSE_PREFIX)
+                }
+                line.startsWith(LOCK_TARGET_PREFIX) -> {
+                    if (parts.size == 4) return emptyList()
+                    parts += parseRow(line, LOCK_TARGET_PREFIX)
+                }
+            }
+        }
+        val cause = causes.singleOrNull() ?: return emptyList()
+        val pid = selectorInteger(cause, "pid", 1, Int.MAX_VALUE) ?: return emptyList()
+        if (!selectorHeader(cause, pid) || !selectorCauseChain(cause)) return emptyList()
+        val count = parts.firstOrNull()?.let { selectorInteger(it, "parts", 1, 4) } ?: return emptyList()
+        if (parts.size != count) return emptyList()
+        val files = ArrayList<JSONObject>(24)
+        for ((index, row) in parts.withIndex()) {
+            if (!selectorHeader(row, pid) || selectorInteger(row, "part", 1, 4) != index + 1 ||
+                selectorInteger(row, "parts", 1, 4) != count ||
+                row.opt("evidence") != "post-failure-current-paths" ||
+                row.opt("snapshotCoverage") != "partial") return emptyList()
+            val entries = row.optJSONArray("files") ?: return emptyList()
+            if (entries.length() > 6 || (index < count - 1 && entries.length() != 6)) return emptyList()
+            for (entry in 0 until entries.length()) {
+                files += entries.optJSONObject(entry) ?: return emptyList()
+            }
+        }
+        val nativeAttachment = attachments.singleOrNull { it.entryName == "runtime/proroot-gateway.log" }
+            ?: return emptyList()
+        if (nativeAttachment.content.length > MAX_DIAGNOSTIC_OUTPUT_BYTES) return emptyList()
+        val nativeRows = ArrayList<JSONObject>()
+        for (line in nativeAttachment.content.lineSequence().filter(String::isNotBlank)) {
+            if (line.length > MAX_OWNERSHIP_ROW_BYTES) return emptyList()
+            val row = parseDiagnosticJson(line)
+            if (row.opt("phase") == "unlink-refused") {
+                nativeRows += projectNativeOwnershipRow(NATIVE_OWNERSHIP_PREFIX + line) ?: return emptyList()
+            }
+        }
+        val result = LinkedHashSet<HardlinkEvidenceTarget>()
+        for (file in files) {
+            val role = file.opt("role") as? String ?: return emptyList()
+            if (role !in HARDLINK_EVIDENCE_ROLES || file.opt("kind") != "regular") continue
+            val dev = selectorIdentity(file, "dev") ?: return emptyList()
+            val ino = selectorIdentity(file, "ino") ?: return emptyList()
+            fun matches(row: JSONObject): Boolean =
+                selectorInteger(row, "pid", 1, Int.MAX_VALUE) == pid &&
+                    row.opt("phase") == "unlink-refused" && row.opt("operation") == "unlink" &&
+                    (row.opt("code") as? Number)?.toDouble() == -116.0 && row.opt("origin") == "guard" &&
+                    row.opt("stage") == "orphan-member-parent" && row.opt("reason") == "wrong-parent" &&
+                    row.opt("owner") == "yes" &&
+                    selectorIdentity(row, "targetDev") == dev && selectorIdentity(row, "targetIno") == ino
+            if (nativeRows.lastOrNull { selectorInteger(it, "pid", 1, Int.MAX_VALUE) == pid }?.let(::matches) == true) {
+                result += HardlinkEvidenceTarget(pid, role, dev, ino)
+            }
+        }
+        return result.take(4)
+    } catch (_: DiagnosticCollectionFailure) {
+        return emptyList()
+    }
+}
+
+private fun selectorInteger(row: JSONObject, key: String, minimum: Int, maximum: Int): Int? =
+    (row.opt(key) as? Long)?.takeIf { it in minimum.toLong()..maximum.toLong() }?.toInt()
+
+private fun selectorIdentity(row: JSONObject, key: String): String? =
+    (row.opt(key) as? String)?.takeIf {
+        it.length in 1..20 && (it == "0" || it[0] in '1'..'9') &&
+            it.all { digit -> digit in '0'..'9' } && it.toULongOrNull() != null
+    }
+
+private fun selectorHeader(row: JSONObject, pid: Int): Boolean =
+    selectorInteger(row, "v", 1, 1) == 1 && selectorInteger(row, "pid", 1, Int.MAX_VALUE) == pid &&
+        row.opt("phase") == LOCK_EVIDENCE_PHASE && row.opt("coverage") in LOCK_EVIDENCE_COVERAGE
+
+private fun selectorCauseChain(row: JSONObject): Boolean {
+    val nodes = row.optJSONArray("nodes") ?: return false
+    if (nodes.length() !in 2..8) return false
+    for (index in 0 until nodes.length()) {
+        val node = nodes.optJSONObject(index) ?: return false
+        if (selectorInteger(node, "id", 0, 7) != index) return false
+        if (index == 0) {
+            if (!node.has("parent") || !node.isNull("parent") || node.opt("edge") != "root" ||
+                node.opt("kind") != "DoctorSqliteMaintenanceLockUnavailableError") return false
+        } else if (selectorInteger(node, "parent", 0, index - 1) == null ||
+            node.opt("edge") !in LOCK_EVIDENCE_EDGES) return false
+    }
+    var gateway = false
+    var reclaimSite = false
+    for (index in 0 until nodes.length()) {
+        val node = nodes.getJSONObject(index)
+        gateway = gateway || node.opt("kind") == "GatewayLockError"
+        val site = node.optJSONObject("site") ?: continue
+        if (site.opt("scope") == "fs-safe-sidecar-lock-reclaim" &&
+            selectorInteger(site, "line", 1, 9_999_999) != null &&
+            selectorInteger(site, "column", 1, 9_999_999) != null) reclaimSite = true
+    }
+    return gateway && reclaimSite
 }

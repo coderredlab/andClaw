@@ -341,6 +341,11 @@ Schließen Sie die App nicht und erzwingen Sie keinen Stopp, solange die Wiederh
     <string name="settings_ollama_host_address">Host-Adresse</string>
     <string name="settings_ollama_docs_link">Ollama-Dokumentation öffnen →</string>
     <string name="settings_openclaw_update_action">OpenClaw aktualisieren</string>
+    <string name="settings_openclaw_reinstall_action">OpenClaw-Engine neu installieren</string>
+    <string name="settings_openclaw_reinstall_confirmation">Nur die mitgelieferte OpenClaw-Engine neu installieren?\n\nKonten, Einstellungen, Unterhaltungen und Arbeitsbereichsdateien bleiben erhalten. Das Gateway wird während der Installation gestoppt.</string>
+    <string name="openclaw_scoped_recovery_action">Fehlgeschlagenes OpenClaw-Update wiederherstellen</string>
+    <string name="openclaw_scoped_recovery_confirm">Im festgelegten Bereich reparieren und wiederholen</string>
+    <string name="openclaw_scoped_recovery_confirmation">Gateway stoppen und das Update mit einer einmaligen, begrenzten Reparatur wiederholen?\n\nNur verwaiste Hardlink-Metadaten in den von der App verwalteten Engine-Bereinigungsverzeichnissen dürfen repariert werden, wenn nachweislich keine aktiven Aliase in rootfs und der app-privaten /dev/shm-Einbindung vorhanden sind. Konten, Einstellungen, Unterhaltungen und Arbeitsbereichsdateien werden nicht gelöscht.\n\nDer Erhalt früherer Links, die aus diesem Bereich verschoben wurden, kann nicht garantiert werden. Aktive Aliase, eine unvollständige Prüfung, gleichzeitige Änderungen oder unklare Eigentumsverhältnisse verhindern die Reparatur. Diese Erlaubnis gilt nur für diesen Versuch.</string>
     <string name="settings_openclaw_update_running">OpenClaw wird aktualisiert…</string>
     <string name="settings_openclaw_update_available_version">Update verfügbar: %1$s → %2$s</string>
     <string name="settings_openclaw_update_current_version">Installiertes OpenClaw: %1$s</string>
