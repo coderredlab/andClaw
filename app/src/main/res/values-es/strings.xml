@@ -35,6 +35,7 @@
     <string name="step_configuring_rootfs">Configurando…</string>
     <string name="step_extracting_nodejs">Instalando componentes…</string>
     <string name="step_installing_tools">Instalando herramientas…</string>
+    <string name="step_preparing_openclaw">Preparando metadatos y limpiando el motor de IA anterior…</string>
     <string name="step_installing_openclaw">Instalando motor de IA…</string>
     <string name="step_installing_chromium">Instalando navegador…</string>
     <string name="step_applying_patches">Preparando archivos…</string>
@@ -203,6 +204,9 @@ Fallidas: %2$d</string>
     <string name="settings_openclaw_doctor_fix">Reparar configuración de OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_run">Ejecutar reparación de OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_running">En ejecución…</string>
+    <string name="settings_openclaw_doctor_backup">Creando una copia de los datos originales…</string>
+    <string name="settings_openclaw_doctor_config">Comprobando la configuración…</string>
+    <string name="settings_openclaw_doctor_checks">Comprobando y reparando OpenClaw…</string>
     <string name="settings_openclaw_doctor_fix_success">La reparación de OpenClaw se completó</string>
     <string name="settings_openclaw_doctor_fix_failed">La reparación de OpenClaw falló</string>
 

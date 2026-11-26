@@ -115,23 +115,28 @@ fun SetupScreen(
                     Spacer(modifier = Modifier.height(20.dp))
 
                     // 프로그레스 바
-                    LinearProgressIndicator(
-                        progress = { state.progress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                    )
+                    val progressModifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                    if (state.currentStep.isProgressIndeterminate) {
+                        LinearProgressIndicator(modifier = progressModifier)
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { state.progress },
+                            modifier = progressModifier,
+                        )
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
 
-                    // 퍼센트
-                    Text(
-                        text = "${(state.progress * 100).toInt()}%",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                        // 퍼센트
+                        Text(
+                            text = "${(state.progress * 100).toInt()}%",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
                 }
             }
 

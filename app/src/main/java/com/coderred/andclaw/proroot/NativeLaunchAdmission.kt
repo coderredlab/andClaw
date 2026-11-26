@@ -17,22 +17,32 @@ internal object NativeLaunchAdmission {
     private var heldDescriptor = -1
     internal const val LOCK_FILE = "native-launch-admission.lock"
 
-    fun start(builder: ProcessBuilder, files: File): Process = withAdmission(files) { builder.start() }
+    fun start(builder: ProcessBuilder, files: File, validateRoute: (() -> Unit)? = null): Process =
+        withAdmission(files) {
+            validateRoute?.invoke()
+            builder.start()
+        }
 
-    fun runWorker(files: File, launcher: String, action: Int, arguments: List<String>): Int =
+    fun runWorker(
+        files: File, launcher: String, action: Int, arguments: List<String>, diagnostic: ByteArray? = null,
+    ): Int =
         withAdmission(files) {
             if (action == NativeStartupBridge.LEGACY_RECEIPT ||
                 action == NativeStartupBridge.METADATA_MIGRATION ||
-                action == NativeStartupBridge.GATEWAY_RECEIPT
+                action == NativeStartupBridge.GATEWAY_RECEIPT ||
+                action == NativeStartupBridge.INODE_FORMAT_RECONCILE ||
+                action == NativeStartupBridge.INODE_FORMAT_BATCH
             ) {
                 // Probe NEW syscall support in an exec child first. SIGSYS on
                 // old Android must refuse here, never kill the Java process.
                 val capabilities = NativeStartupBridge.runWorker(
                     heldDescriptor, launcher, NativeStartupBridge.UID_CAPABILITIES, emptyList(),
+                    diagnostic,
                 )
                 if (capabilities != 0) return@withAdmission 125
+                diagnostic?.fill(0)
             }
-            NativeStartupBridge.runWorker(heldDescriptor, launcher, action, arguments)
+            NativeStartupBridge.runWorker(heldDescriptor, launcher, action, arguments, diagnostic)
         }
 
     fun <T> withAdmission(files: File, action: () -> T): T = synchronized(monitor) {

@@ -6,7 +6,7 @@ import com.coderred.andclaw.proroot.ArchiveUtils
 import com.coderred.andclaw.proroot.NativeLaunchAdmission
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
+import java.io.InputStream
 import kotlin.coroutines.coroutineContext
 
 class TarInstaller(
@@ -20,72 +20,75 @@ class TarInstaller(
         installInternal(
             spec = spec,
             onProgress = onProgress,
-            onCopyProgress = { _, _ -> },
+            onReadProgress = { _, _ -> },
         )
     }
 
     suspend fun install(
         spec: TarInstallSpec,
         onProgress: (entries: Int) -> Unit,
-        onCopyProgress: (copiedBytes: Long, totalBytes: Long) -> Unit,
+        onReadProgress: (readBytes: Long, totalBytes: Long) -> Unit,
     ) {
         installInternal(
             spec = spec,
             onProgress = onProgress,
-            onCopyProgress = onCopyProgress,
+            onReadProgress = onReadProgress,
         )
     }
 
     private suspend fun installInternal(
         spec: TarInstallSpec,
         onProgress: (entries: Int) -> Unit,
-        onCopyProgress: (copiedBytes: Long, totalBytes: Long) -> Unit,
+        onReadProgress: (readBytes: Long, totalBytes: Long) -> Unit,
     ) = withContext<Unit>(Dispatchers.IO) {
         val operationContext = coroutineContext
         NativeLaunchAdmission.withAdmission(context.filesDir) {
-            val cacheFile = File(spec.cacheDir, spec.assetName)
             val totalBytes = readAssetLength(spec.assetName)
-            copyAssetToFile(spec.assetName, cacheFile) { copied ->
-                onCopyProgress(copied, totalBytes)
-            }
-            onCopyProgress(totalBytes.takeIf { it > 0 } ?: cacheFile.length(), totalBytes)
-
-            try {
+            onReadProgress(0, totalBytes)
+            ProgressInputStream(context.assets.open(spec.assetName), totalBytes, onReadProgress).use { input ->
                 ArchiveUtils.extractTarGz(
-                    tarGzFile = cacheFile,
+                    tarGzInput = input,
                     destDir = spec.destinationDir,
                     operationContext = operationContext,
                     stripComponents = spec.stripComponents,
                     onProgress = onProgress,
                 )
-                executableManifest.apply(spec.assetName, spec.permissionRootDir)
-            } finally {
-                cacheFile.delete()
+                input.reportRemainingProgress()
             }
+            executableManifest.apply(spec.assetName, spec.permissionRootDir)
             Unit
         }
     }
 
-    private fun copyAssetToFile(
-        assetName: String,
-        destFile: File,
-        onChunkCopied: (copiedBytes: Long) -> Unit,
-    ): Long {
-        destFile.parentFile?.mkdirs()
-        var total = 0L
-        context.assets.open(assetName).buffered(65536).use { input ->
-            destFile.outputStream().buffered(65536).use { output ->
-                val buffer = ByteArray(65536)
-                var read: Int
-                while (input.read(buffer).also { read = it } != -1) {
-                    output.write(buffer, 0, read)
-                    total += read
-                    onChunkCopied(total)
-                }
-                output.flush()
-            }
+    private class ProgressInputStream(
+        private val input: InputStream,
+        private val totalBytes: Long,
+        private val onProgress: (Long, Long) -> Unit,
+    ) : InputStream() {
+        private var readBytes = 0L
+        private var reportedBytes = 0L
+
+        override fun read(): Int = input.read().also { if (it >= 0) advance(1) }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            input.read(buffer, offset, length).also { if (it > 0) advance(it.toLong()) }
+
+        override fun skip(count: Long): Long = input.skip(count).also { if (it > 0) advance(it) }
+
+        override fun available(): Int = input.available()
+
+        override fun close() = input.close()
+
+        private fun advance(count: Long) {
+            readBytes += count
+            if (readBytes - reportedBytes >= 65536) reportRemainingProgress()
         }
-        return total
+
+        fun reportRemainingProgress() {
+            if (readBytes == reportedBytes) return
+            reportedBytes = readBytes
+            onProgress(readBytes, totalBytes)
+        }
     }
 
     private fun readAssetLength(assetName: String): Long {

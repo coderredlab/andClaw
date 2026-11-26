@@ -31,6 +31,7 @@
     <string name="step_configuring_rootfs">Mengonfigurasi…</string>
     <string name="step_extracting_nodejs">Memasang komponen…</string>
     <string name="step_installing_tools">Memasang alat…</string>
+    <string name="step_preparing_openclaw">Menyiapkan metadata dan membersihkan mesin AI sebelumnya…</string>
     <string name="step_installing_openclaw">Memasang mesin AI…</string>
     <string name="step_installing_chromium">Memasang browser…</string>
     <string name="step_applying_patches">Menyiapkan file…</string>
@@ -191,6 +192,9 @@ Gagal: %2$d</string>
     <string name="settings_openclaw_doctor_fix">Perbaiki pengaturan OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_run">Jalankan perbaikan OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_running">Berjalan…</string>
+    <string name="settings_openclaw_doctor_backup">Mencadangkan data asli…</string>
+    <string name="settings_openclaw_doctor_config">Memeriksa konfigurasi…</string>
+    <string name="settings_openclaw_doctor_checks">Memeriksa dan memperbaiki OpenClaw…</string>
     <string name="settings_openclaw_doctor_fix_success">Perbaikan OpenClaw selesai</string>
     <string name="settings_openclaw_doctor_fix_failed">Perbaikan OpenClaw gagal</string>
 

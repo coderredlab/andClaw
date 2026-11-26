@@ -173,6 +173,37 @@ internal object OpenClawPluginInstallStateStore {
             rootDirs = managedPluginRootDirs(template.optJSONArray("plugins") ?: JSONArray()),
         )
         val staleBefore = staleManagedPluginIds(beforeState, templateState)
+        // The template's derived signatures describe the build machine, not this
+        // device. Keep the official runtime index when its install bindings match;
+        // OpenClaw still validates changed files, config and source admissions.
+        var unchangedManagedRecords = 0
+        var bindingsUnchanged = true
+        for (pluginId in managedPluginIds) {
+            val record = templateRecords.optJSONObject(pluginId) ?: continue
+            if (!jsonValuesEqual(installRecords.opt(pluginId), record) ||
+                templateState.rootDirs[pluginId] == null ||
+                beforeState.rootDirs[pluginId] != templateState.rootDirs[pluginId]) {
+                bindingsUnchanged = false
+                break
+            }
+            var entries = 0
+            for (position in 0 until existingPlugins.length()) {
+                if (existingPlugins.optJSONObject(position)?.optString("pluginId")?.trim() == pluginId) entries++
+            }
+            if (entries != 1) {
+                bindingsUnchanged = false
+                break
+            }
+            unchangedManagedRecords++
+        }
+        if (bindingsUnchanged && unchangedManagedRecords > 0) {
+            return MergeResult(
+                changed = false,
+                mergedRecords = unchangedManagedRecords,
+                conflictingManagedPluginIds = emptyList(),
+                staleManagedPluginIds = staleBefore,
+            )
+        }
 
         val beforeInstallRecords = installRecords.toString()
         val beforePlugins = existingPlugins.toString()
@@ -360,6 +391,28 @@ internal object OpenClawPluginInstallStateStore {
         val installPaths: Map<String, String> = emptyMap(),
         val rootDirs: Map<String, String> = emptyMap(),
     )
+
+    private fun jsonValuesEqual(left: Any?, right: Any?): Boolean {
+        if (left === right) return true
+        if (left == null || right == null) return false
+        if (left is JSONObject && right is JSONObject) {
+            if (left.length() != right.length()) return false
+            val keys = left.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (!right.has(key) || !jsonValuesEqual(left.opt(key), right.opt(key))) return false
+            }
+            return true
+        }
+        if (left is JSONArray && right is JSONArray) {
+            if (left.length() != right.length()) return false
+            for (index in 0 until left.length()) {
+                if (!jsonValuesEqual(left.opt(index), right.opt(index))) return false
+            }
+            return true
+        }
+        return left == right
+    }
 
     private fun unchangedMergeResult() = MergeResult(
         changed = false,

@@ -6,6 +6,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.StandardCopyOption
+import java.util.UUID
 import org.json.JSONArray
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -24,6 +25,8 @@ internal object OpenClawAuthProfileStore {
     private const val SHARED_STORE_ROW_KEY = "authProfiles.store"
     private const val SHARED_STATE_ROW_KEY = "authProfiles.state"
     private const val SHARED_OWNERSHIP_ROW_KEY = "auth.sharedStore"
+    private const val AUTH_ALIAS_RECEIPT_KEY = "auth-profile-sqlite-alias-map:v1"
+    private const val AUTHORIZATION_LIFETIMES = "authorizationLifetimes"
     private const val AGENT_ID = "main"
     private const val AGENT_SCHEMA_VERSION = 1
     private val operationMutex = Mutex()
@@ -228,7 +231,7 @@ internal object OpenClawAuthProfileStore {
                 !storedAuthRowsMatch(sourceStore, targetStore)
             val stateConflict = sourceState != null && targetState != null &&
                 !storedAuthRowsMatch(sourceState, targetState)
-            if (!storeConflict && !stateConflict) return@withOperationLock false
+            // An earlier app reconciliation may already have mirrored a retired alias into both rows.
             val canonicalStorage = resolveAuthStorage(rootfsDir)
 
             val reconciledStore = if (storeConflict) {
@@ -249,6 +252,10 @@ internal object OpenClawAuthProfileStore {
             } else {
                 sourceState?.payload ?: targetState?.payload
             }
+            val retiredRecordedAlias = canonicalStorage.shared && sourceStore != null && targetStore != null &&
+                sourceState != null && targetState != null && reconciledStore != null && reconciledState != null &&
+                removeReintroducedOAuthAliases(rootfsDir, shared, reconciledStore, reconciledState)
+            if (!storeConflict && !stateConflict && !retiredRecordedAlias) return@withOperationLock false
             if (reconciledStore != null && reconciledState != null) {
                 pruneStateToExistingProfiles(
                     reconciledState,
@@ -288,6 +295,89 @@ internal object OpenClawAuthProfileStore {
             }
             true
         }
+
+    /** Only collapse full duplicate credentials already assigned a canonical slot by official Doctor. */
+    private fun removeReintroducedOAuthAliases(
+        rootfsDir: File,
+        shared: AuthSqliteStorage,
+        store: JSONObject,
+        state: JSONObject,
+    ): Boolean {
+        val profiles = store.optJSONObject("profiles") ?: return false
+        if (profiles.keys().asSequence().none { it.startsWith("$LEGACY_CODEX_OAUTH_PROVIDER:") }) return false
+        val config = File(rootfsDir, "root/.openclaw/openclaw.json")
+        val parsed = runCatching { JSONObject(config.readText()) }.getOrNull() ?: return false
+        val providers = parsed.optJSONObject("models")?.optJSONObject("providers")
+        if (providers?.has(LEGACY_CODEX_OAUTH_PROVIDER) == true) return false
+        val authoredConfig = parsed.toString()
+        // Includes may still select an alias outside the configuration we can inspect here.
+        if (authoredConfig.contains("\"\$include\"")) return false
+        val receipt = SQLiteDatabase.openDatabase(shared.file.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+            val hasReceipts = db.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_sources'", null,
+            ).use { it.moveToFirst() }
+            if (!hasReceipts) return false
+            db.rawQuery(
+                "SELECT report_json FROM migration_sources WHERE source_key=? AND status='completed'",
+                arrayOf(AUTH_ALIAS_RECEIPT_KEY),
+            ).use { if (it.moveToFirst()) JSONObject(it.getString(0)) else return false }
+        }
+        if (receipt.optString("format") != AUTH_ALIAS_RECEIPT_KEY) return false
+        val mappings = receipt.optJSONArray("mappings") ?: return false
+        var changed = false
+        for (i in 0 until mappings.length()) {
+            val mapping = mappings.optJSONObject(i) ?: continue
+            val from = mapping.optString("from").takeIf { it.startsWith("$LEGACY_CODEX_OAUTH_PROVIDER:") } ?: continue
+            if (store.optJSONObject(AUTHORIZATION_LIFETIMES)?.has(from) == true) continue
+            if (authoredConfig.contains(JSONObject.quote(from))) continue
+            val to = mapping.optString("to").takeIf { it.startsWith("$OPENAI_PROVIDER:") } ?: continue
+            val credentials = mapping.optJSONArray("credentials") ?: continue
+            if ((0 until credentials.length()).none {
+                credentials.optJSONObject(it)?.optString("databasePath") == "/$SHARED_AUTH_SQLITE_PATH"
+            }) continue
+            val old = profiles.optJSONObject(from) ?: continue
+            val current = profiles.optJSONObject(to) ?: continue
+            if (old.optString("provider") != LEGACY_CODEX_OAUTH_PROVIDER ||
+                old.optString("type") != "oauth" || old.has("oauthRef") ||
+                old.optString("accountId").isBlank() ||
+                listOf("enterpriseUrl", "tokenEndpoint", "deviceAuthorizationEndpoint", "issuer").any(old::has) ||
+                !jsonContentEquals(canonicalCredential(old), current)
+            ) continue
+            val containers = listOf(store, state)
+            if (containers.any { container ->
+                val stats = container.optJSONObject("usageStats") ?: return@any false
+                stats.has(from) && stats.has(to) && canonicalJson(stats.opt(from)) != canonicalJson(stats.opt(to))
+            }) continue
+            for (container in containers) {
+                val stats = container.optJSONObject("usageStats")
+                stats?.remove(from)?.let { if (!stats.has(to)) stats.put(to, it) }
+                val lastGood = container.optJSONObject("lastGood")
+                if (lastGood?.optString(LEGACY_CODEX_OAUTH_PROVIDER) == from) {
+                    if (!lastGood.has(OPENAI_PROVIDER)) lastGood.put(OPENAI_PROVIDER, to)
+                    lastGood.remove(LEGACY_CODEX_OAUTH_PROVIDER)
+                }
+                if (lastGood?.optString(OPENAI_PROVIDER) == from) lastGood.put(OPENAI_PROVIDER, to)
+                val order = container.optJSONObject("order") ?: continue
+                for (provider in listOf(OPENAI_PROVIDER, LEGACY_CODEX_OAUTH_PROVIDER)) {
+                    val ids = order.optJSONArray(provider) ?: continue
+                    val replacement = JSONArray()
+                    for (j in 0 until ids.length()) {
+                        val value = ids.get(j)
+                        when {
+                            value != from -> replacement.put(value)
+                            provider == OPENAI_PROVIDER -> replacement.put(to)
+                            !order.has(OPENAI_PROVIDER) -> order.put(OPENAI_PROVIDER, JSONArray().put(to))
+                        }
+                    }
+                    if (provider == LEGACY_CODEX_OAUTH_PROVIDER && replacement.length() == 0) order.remove(provider)
+                    else order.put(provider, replacement)
+                }
+            }
+            profiles.remove(from)
+            changed = true
+        }
+        return changed
+    }
 
     private fun mergeAuthStores(source: JSONObject, target: JSONObject): JSONObject {
         val merged = target.deepCopy()
@@ -744,8 +834,9 @@ internal object OpenClawAuthProfileStore {
                         put("provider", OPENAI_PROVIDER)
                         put("access", accessToken)
                         put("refresh", refreshToken)
-                        put("expires", expires)
+                        // Doctor hashes the parsed profile in field order: OAuth metadata precedes expiry.
                         put("accountId", accountId)
+                        put("expires", expires)
                     },
                 )
                 CanonicalMutation(payload) { Unit }
@@ -1440,6 +1531,7 @@ internal object OpenClawAuthProfileStore {
         state: JSONObject,
         hooks: MigrationHooks = MigrationHooks(),
     ) {
+        retainAuthorizationLifetimes(snapshot.sqliteStore ?: snapshot.jsonStore, store)
         val mirror = buildJsonMirror(store, state)
         val sqliteChanged = !jsonContentEquals(snapshot.sqliteStore, store) ||
             !jsonContentEquals(snapshot.sqliteState, state)
@@ -1486,6 +1578,25 @@ internal object OpenClawAuthProfileStore {
         }
     }
 
+    private fun retainAuthorizationLifetimes(previous: JSONObject?, store: JSONObject) {
+        val raw = previous?.opt(AUTHORIZATION_LIFETIMES) ?: return
+        val existing = raw as? JSONObject ?: error("Invalid auth profile authorization metadata.")
+        if (existing.length() == 0) return
+        val oldProfiles = previous.optJSONObject("profiles")
+        val profiles = store.getJSONObject("profiles")
+        val lifetimes = JSONObject()
+        for (profileId in existing.keys()) {
+            val lifetime = existing.get(profileId)
+            check(lifetime is String && lifetime.length == 36 && lifetime.all { it in '0'..'9' || it in 'a'..'f' || it == '-' }) {
+                "Invalid auth profile authorization metadata."
+            }
+            // Match the engine's generation fence, including a tombstone when a tracked slot is removed.
+            val unchanged = jsonContentEquals(oldProfiles?.optJSONObject(profileId), profiles.optJSONObject(profileId))
+            lifetimes.put(profileId, if (unchanged) lifetime else UUID.randomUUID().toString())
+        }
+        store.put(AUTHORIZATION_LIFETIMES, lifetimes)
+    }
+
     private fun persistCanonicalPayloadInTransaction(
         rootfsDir: File,
         db: SQLiteDatabase,
@@ -1494,6 +1605,7 @@ internal object OpenClawAuthProfileStore {
         payload: CanonicalPayload,
         hooks: MigrationHooks,
     ): Boolean {
+        retainAuthorizationLifetimes(snapshot.sqliteStore ?: snapshot.jsonStore, payload.store)
         verifyNoLegacyActiveReferences(payload.store, payload.state)
         val sqliteChanged = !jsonContentEquals(snapshot.sqliteStore, payload.store) ||
             !jsonContentEquals(snapshot.sqliteState, payload.state)

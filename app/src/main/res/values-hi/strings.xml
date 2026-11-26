@@ -31,6 +31,7 @@
     <string name="step_configuring_rootfs">कॉन्फ़िगर किया जा रहा है…</string>
     <string name="step_extracting_nodejs">घटक स्थापित किए जा रहे हैं…</string>
     <string name="step_installing_tools">उपकरण स्थापित किए जा रहे हैं…</string>
+    <string name="step_preparing_openclaw">मेटाडेटा तैयार किया जा रहा है और पिछले AI इंजन की सफ़ाई की जा रही है…</string>
     <string name="step_installing_openclaw">AI इंजन स्थापित किया जा रहा है…</string>
     <string name="step_installing_chromium">ब्राउज़र स्थापित किया जा रहा है…</string>
     <string name="step_applying_patches">फ़ाइलें तैयार की जा रही हैं…</string>
@@ -191,6 +192,9 @@
     <string name="settings_openclaw_doctor_fix">OpenClaw सेटअप की मरम्मत करें</string>
     <string name="settings_openclaw_doctor_fix_run">OpenClaw मरम्मत चलाएँ</string>
     <string name="settings_openclaw_doctor_fix_running">चल रहा है…</string>
+    <string name="settings_openclaw_doctor_backup">मूल डेटा का बैकअप लिया जा रहा है…</string>
+    <string name="settings_openclaw_doctor_config">कॉन्फ़िगरेशन की जाँच की जा रही है…</string>
+    <string name="settings_openclaw_doctor_checks">OpenClaw की जाँच और मरम्मत की जा रही है…</string>
     <string name="settings_openclaw_doctor_fix_success">OpenClaw मरम्मत पूरी हो गई</string>
     <string name="settings_openclaw_doctor_fix_failed">OpenClaw मरम्मत विफल रही</string>
 

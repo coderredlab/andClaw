@@ -384,6 +384,7 @@ fun DashboardScreen(
             },
             stepLabel = stringResource(setupState.currentStep.displayNameRes),
             progress = setupState.progress,
+            isProgressIndeterminate = setupState.currentStep.isProgressIndeterminate,
         )
     }
 }
@@ -1149,6 +1150,7 @@ private fun BundleActionProgressDialog(
     descriptionText: String,
     stepLabel: String,
     progress: Float,
+    isProgressIndeterminate: Boolean,
 ) {
     val safeProgress = progress.coerceIn(0f, 1f)
     Dialog(
@@ -1191,14 +1193,23 @@ private fun BundleActionProgressDialog(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    LinearProgressIndicator(
-                        progress = { safeProgress },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp),
-                    )
+                    val progressModifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                    if (isProgressIndeterminate) {
+                        LinearProgressIndicator(modifier = progressModifier)
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { safeProgress },
+                            modifier = progressModifier,
+                        )
+                    }
                     Text(
-                        text = "${(safeProgress * 100).toInt()}% · $stepLabel",
+                        text = if (isProgressIndeterminate) {
+                            stepLabel
+                        } else {
+                            "${(safeProgress * 100).toInt()}% · $stepLabel"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

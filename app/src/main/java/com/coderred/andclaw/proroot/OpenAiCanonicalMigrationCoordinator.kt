@@ -209,6 +209,19 @@ internal object OpenAiCanonicalRuntimeState {
     private const val SESSIONS_INDEX_PATH = "root/.openclaw/agents/main/sessions/sessions.json"
     private const val SESSIONS_DIR_PATH = "root/.openclaw/agents/main/sessions"
     private val LEGACY_OPENAI_PROVIDERS = setOf("openai-codex", "codex", "codex-cli")
+    private val JSON_SESSION_RELEASE = Regex("""2026\.[1-7]\.\d+(?:[-+][0-9A-Za-z.-]+)?""")
+
+    fun legacySessionIndex(rootfsDir: File): File? {
+        val file = File(rootfsDir, SESSIONS_INDEX_PATH)
+        if (!file.isFile) return null
+        // 2026.8.1 split out session-store-paths: sessions.json is now an SDK locator
+        // (and possibly Doctor's migration input), not a writable session index.
+        val manifest = runCatching {
+            readJsonIfPresent(File(rootfsDir, "usr/local/lib/node_modules/openclaw/package.json"))
+        }.getOrNull() ?: return null
+        if (manifest.optJSONObject("exports")?.has("./plugin-sdk/session-store-paths") == true) return null
+        return file.takeIf { JSON_SESSION_RELEASE.matches(manifest.optString("version")) }
+    }
 
     data class Inspection(
         val modeHint: OpenAiConnectionMode?,
@@ -332,7 +345,7 @@ internal object OpenAiCanonicalRuntimeState {
         hasUsablePlatformApiKeyCredential: Boolean? = null,
     ): Inspection {
         val config = readJsonIfPresent(File(rootfsDir, OPENCLAW_CONFIG_PATH))
-        val sessions = readJsonIfPresent(File(rootfsDir, SESSIONS_INDEX_PATH))
+        val sessions = legacySessionIndex(rootfsDir)?.let(::readJsonIfPresent)
         val bindings = codexBindingFiles(rootfsDir)
         val modeHint = config?.let {
             detectModeHint(
@@ -364,8 +377,8 @@ internal object OpenAiCanonicalRuntimeState {
                 changed = true
             }
         }
-        val sessionsFile = File(rootfsDir, SESSIONS_INDEX_PATH)
-        readJsonIfPresent(sessionsFile)?.let { sessions ->
+        legacySessionIndex(rootfsDir)?.let { sessionsFile ->
+            val sessions = readJsonIfPresent(sessionsFile) ?: return@let
             if (normalizeSessions(sessions, policy)) {
                 writeJsonAtomically(sessionsFile, sessions)
                 changed = true
@@ -395,7 +408,7 @@ internal object OpenAiCanonicalRuntimeState {
                 "Canonical OpenAI config still contains a legacy active reference."
             }
         }
-        readJsonIfPresent(File(rootfsDir, SESSIONS_INDEX_PATH))?.let { sessions ->
+        legacySessionIndex(rootfsDir)?.let(::readJsonIfPresent)?.let { sessions ->
             check(!normalizeSessions(JSONObject(sessions.toString()), policy)) {
                 "Canonical OpenAI sessions read-back did not match target mode."
             }

@@ -288,6 +288,7 @@ fun SettingsScreen(
     val memorySearchProvider by viewModel.memorySearchProvider.collectAsState()
     val memorySearchApiKey by viewModel.memorySearchApiKey.collectAsState()
     val isDoctorFixRunning by viewModel.isDoctorFixRunning.collectAsState()
+    val doctorFixProgress by viewModel.doctorFixProgress.collectAsState()
     val doctorFixResult by viewModel.doctorFixResult.collectAsState()
     val isOpenClawExtensionPruneRunning by viewModel.isOpenClawExtensionPruneRunning.collectAsState()
     val openClawExtensionPruneResult by viewModel.openClawExtensionPruneResult.collectAsState()
@@ -311,7 +312,7 @@ fun SettingsScreen(
     val isCodexAuthenticated by viewModel.isCodexAuthenticated.collectAsState()
     val isGitHubCopilotAuthInProgress by viewModel.isGitHubCopilotAuthInProgress.collectAsState()
     val isGitHubCopilotAuthenticated by viewModel.isGitHubCopilotAuthenticated.collectAsState()
-    KeepScreenOnEffect(enabled = isRecoveryInstallRunning || isOpenClawUpdateRunning)
+    KeepScreenOnEffect(enabled = isRecoveryInstallRunning || isOpenClawUpdateRunning || isDoctorFixRunning)
     val codexAuthUrl by viewModel.codexAuthUrl.collectAsState()
     val codexAuthDebugLine by viewModel.codexAuthDebugLine.collectAsState()
     val gitHubCopilotAuthUrl by viewModel.gitHubCopilotAuthUrl.collectAsState()
@@ -1126,7 +1127,7 @@ fun SettingsScreen(
                         SettingClickableRow(
                             title = stringResource(R.string.settings_openclaw_doctor_fix),
                             value = if (isDoctorFixRunning) {
-                                stringResource(R.string.settings_openclaw_doctor_fix_running)
+                                stringResource(doctorFixProgress)
                             } else {
                                 stringResource(R.string.settings_openclaw_doctor_fix_run)
                             },
@@ -2481,6 +2482,7 @@ fun SettingsScreen(
             isOpenClawUpdateRunning = isOpenClawUpdateRunning,
             progress = setupState.progress,
             stepLabel = stringResource(setupState.currentStep.displayNameRes),
+            isProgressIndeterminate = setupState.currentStep.isProgressIndeterminate,
         )
     }
 
@@ -2614,6 +2616,7 @@ private fun RecoveryInstallProgressDialog(
     isOpenClawUpdateRunning: Boolean,
     progress: Float,
     stepLabel: String,
+    isProgressIndeterminate: Boolean,
 ) {
     val titleText = when {
         isOpenClawUpdateRunning -> stringResource(R.string.settings_openclaw_update_action)
@@ -2675,14 +2678,23 @@ private fun RecoveryInstallProgressDialog(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    LinearProgressIndicator(
-                        progress = { progress.coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp),
-                    )
+                    val progressModifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                    if (isProgressIndeterminate) {
+                        LinearProgressIndicator(modifier = progressModifier)
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { progress.coerceIn(0f, 1f) },
+                            modifier = progressModifier,
+                        )
+                    }
                     Text(
-                        text = "${(progress.coerceIn(0f, 1f) * 100).toInt()}% · $stepLabel",
+                        text = if (isProgressIndeterminate) {
+                            stepLabel
+                        } else {
+                            "${(progress.coerceIn(0f, 1f) * 100).toInt()}% · $stepLabel"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

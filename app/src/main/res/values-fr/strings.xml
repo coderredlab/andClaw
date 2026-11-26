@@ -29,6 +29,7 @@
     <string name="step_configuring_rootfs">Configuration…</string>
     <string name="step_extracting_nodejs">Installation des composants…</string>
     <string name="step_installing_tools">Installation des outils…</string>
+    <string name="step_preparing_openclaw">Préparation des métadonnées et nettoyage du moteur IA précédent…</string>
     <string name="step_installing_openclaw">Installation du moteur IA…</string>
     <string name="step_installing_chromium">Installation du navigateur…</string>
     <string name="step_applying_patches">Préparation des fichiers…</string>
@@ -192,6 +193,9 @@ Certains éléments n’ont pas pu être supprimés.</string>
     <string name="settings_openclaw_doctor_fix">Réparer la configuration OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_run">Lancer la réparation OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_running">En cours d’exécution…</string>
+    <string name="settings_openclaw_doctor_backup">Sauvegarde des données d’origine…</string>
+    <string name="settings_openclaw_doctor_config">Vérification de la configuration…</string>
+    <string name="settings_openclaw_doctor_checks">Vérification et réparation d’OpenClaw…</string>
     <string name="settings_openclaw_doctor_fix_success">La réparation OpenClaw est terminée</string>
     <string name="settings_openclaw_doctor_fix_failed">La réparation OpenClaw a échoué</string>
 

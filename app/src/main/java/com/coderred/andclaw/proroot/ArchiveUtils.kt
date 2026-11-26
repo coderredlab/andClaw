@@ -7,7 +7,7 @@ import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileInputStream
+import java.io.InputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
@@ -20,19 +20,19 @@ object ArchiveUtils {
     private const val TAG = "ArchiveUtils"
 
     /**
-     * tar.gz 파일을 지정 디렉토리에 압축 해제한다.
+     * tar.gz 스트림을 지정 디렉토리에 압축 해제하고 입력을 닫는다.
      * symlink, hardlink, 파일 퍼미션을 보존한다.
      * Blocking: the caller supplies its cancellation context and IO dispatch.
      * App-owned installation runs inside TarInstaller's native admission gate.
      * zip-slip 공격을 방지한다.
      *
-     * @param tarGzFile 압축 파일
+     * @param tarGzInput 압축된 tar 입력 스트림
      * @param destDir 추출 대상 디렉토리
      * @param stripComponents 경로에서 제거할 선행 컴포넌트 수 (tar --strip-components와 동일)
      * @param onProgress 진행률 콜백 (추출된 엔트리 수)
      */
     fun extractTarGz(
-        tarGzFile: File,
+        tarGzInput: InputStream,
         destDir: File,
         operationContext: CoroutineContext,
         stripComponents: Int = 0,
@@ -42,9 +42,10 @@ object ArchiveUtils {
         destDir.mkdirs()
         val destCanonical = destDir.canonicalPath
         var entryCount = 0
+        val buffer = ByteArray(32768)
 
         GzipCompressorInputStream(
-            BufferedInputStream(FileInputStream(tarGzFile), 65536)
+            BufferedInputStream(tarGzInput, 65536)
         ).use { gzIn ->
             TarArchiveInputStream(gzIn).use { tarIn ->
                 while (true) {
@@ -132,9 +133,9 @@ object ArchiveUtils {
                                 outFile.delete()
                             }
                             FileOutputStream(outFile).use { output ->
-                                val buffer = ByteArray(32768)
                                 var len: Int
                                 while (tarIn.read(buffer).also { len = it } != -1) {
+                                    operationContext.ensureActive()
                                     output.write(buffer, 0, len)
                                 }
                             }

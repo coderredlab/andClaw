@@ -31,6 +31,7 @@
     <string name="step_configuring_rootfs">Yapılandırılıyor…</string>
     <string name="step_extracting_nodejs">Bileşenler yükleniyor…</string>
     <string name="step_installing_tools">Araçlar yükleniyor…</string>
+    <string name="step_preparing_openclaw">Meta veriler hazırlanıyor ve önceki yapay zeka motoru temizleniyor…</string>
     <string name="step_installing_openclaw">Yapay zeka motoru yükleniyor…</string>
     <string name="step_installing_chromium">Tarayıcı yükleniyor…</string>
     <string name="step_applying_patches">Dosyalar hazırlanıyor…</string>
@@ -191,6 +192,9 @@ Başarısız: %2$d</string>
     <string name="settings_openclaw_doctor_fix">OpenClaw kurulumunu onar</string>
     <string name="settings_openclaw_doctor_fix_run">OpenClaw onarımını çalıştır</string>
     <string name="settings_openclaw_doctor_fix_running">Çalışıyor…</string>
+    <string name="settings_openclaw_doctor_backup">Özgün veriler yedekleniyor…</string>
+    <string name="settings_openclaw_doctor_config">Yapılandırma denetleniyor…</string>
+    <string name="settings_openclaw_doctor_checks">OpenClaw denetleniyor ve onarılıyor…</string>
     <string name="settings_openclaw_doctor_fix_success">OpenClaw onarımı tamamlandı</string>
     <string name="settings_openclaw_doctor_fix_failed">OpenClaw onarımı başarısız oldu</string>
 

@@ -31,6 +31,7 @@
     <string name="step_configuring_rootfs">Đang cấu hình…</string>
     <string name="step_extracting_nodejs">Đang cài đặt các thành phần…</string>
     <string name="step_installing_tools">Đang cài đặt công cụ…</string>
+    <string name="step_preparing_openclaw">Đang chuẩn bị siêu dữ liệu và dọn dẹp công cụ AI trước đó…</string>
     <string name="step_installing_openclaw">Đang cài đặt công cụ AI…</string>
     <string name="step_installing_chromium">Đang cài đặt trình duyệt…</string>
     <string name="step_applying_patches">Đang chuẩn bị tệp…</string>
@@ -191,6 +192,9 @@ Thất bại: %2$d</string>
     <string name="settings_openclaw_doctor_fix">Sửa thiết lập OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_run">Chạy sửa lỗi OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_running">Đang chạy…</string>
+    <string name="settings_openclaw_doctor_backup">Đang sao lưu dữ liệu gốc…</string>
+    <string name="settings_openclaw_doctor_config">Đang kiểm tra cấu hình…</string>
+    <string name="settings_openclaw_doctor_checks">Đang kiểm tra và sửa chữa OpenClaw…</string>
     <string name="settings_openclaw_doctor_fix_success">Đã sửa OpenClaw xong</string>
     <string name="settings_openclaw_doctor_fix_failed">Sửa OpenClaw không thành công</string>
 

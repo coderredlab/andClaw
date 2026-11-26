@@ -14,12 +14,17 @@ import java.io.InputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.PriorityQueue
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.json.JSONException
+import org.json.JSONObject
 
 /**
  * proroot 바이너리, rootfs, Node.js 경로를 관리하고
@@ -48,10 +53,15 @@ class ProrootManager(
     ).awaitQuiescent()
 
     internal fun launchGatewayProcess(builder: ProcessBuilder): GatewayProcessOwnership =
-        GatewayProcessOwnership.launch(builder, prorootBinaryPath, context.filesDir)
+        NativeLaunchAdmission.withAdmission(context.filesDir) {
+            requireNativeHardlinkRoute(builder.command())
+            GatewayProcessOwnership.launch(builder, prorootBinaryPath, context.filesDir)
+        }
 
     internal fun startNativeProcess(builder: ProcessBuilder): Process =
-        NativeLaunchAdmission.start(builder, context.filesDir)
+        NativeLaunchAdmission.start(builder, context.filesDir) {
+            requireNativeHardlinkRoute(builder.command())
+        }
 
     private fun requireExclusiveAppUid() {
         val packages = context.packageManager.getPackagesForUid(Os.getuid())
@@ -103,6 +113,71 @@ class ProrootManager(
         }
     }
 
+    internal fun reconcileNativeHardlinkMetadata(runtime: ExecutionRuntime): Unit =
+        NativeLaunchAdmission.withAdmission(context.filesDir) {
+            val root = nativeMetadataRootPath
+            val diagnostic = ByteArray(NativeInodeWorkerDiagnostic.BUFFER_BYTES)
+            val mode = NativeLaunchAdmission.runWorker(
+                context.filesDir, prorootBinaryPath, NativeStartupBridge.INODE_FORMAT_MODE, listOf(root),
+                diagnostic,
+            )
+            val wantV4 = runtime == ExecutionRuntime.PROROOT
+            when (mode) {
+                0 -> {
+                    if (!wantV4) return@withAdmission
+                    // Existing apps on kernels without the proof primitives
+                    // keep the legacy store. Never retry in legacy mode after
+                    // conversion has started or when a V4 store already exists.
+                    val capability = NativeLaunchAdmission.runWorker(
+                        context.filesDir, prorootBinaryPath, NativeStartupBridge.UID_CAPABILITIES, emptyList(),
+                    )
+                    if (capability != 0) {
+                        android.util.Log.i("ProrootManager", "Native inode format not enabled: kernel writer proof unavailable.")
+                        return@withAdmission
+                    }
+                }
+                76 -> if (wantV4) return@withAdmission
+                77 -> Unit // Pending work must go through the guarded reconciliation path.
+                else -> throw StartupCommandTerminationException(
+                    "Native hardlink metadata mode was refused (${NativeInodeWorkerDiagnostic.describe(mode, diagnostic)}).",
+                )
+            }
+            requireExclusiveAppUid()
+            val format = if (wantV4) "v4" else "v3"
+            diagnostic.fill(0)
+            val status = NativeLaunchAdmission.runWorker(
+                context.filesDir, prorootBinaryPath, NativeStartupBridge.INODE_FORMAT_RECONCILE,
+                listOf(
+                    root, shmDir.canonicalPath, context.dataDir.canonicalPath,
+                    context.createDeviceProtectedStorageContext().dataDir.canonicalPath, format,
+                ),
+                diagnostic,
+            )
+            if (status != 0) {
+                throw StartupCommandTerminationException(
+                    "Native hardlink metadata reconciliation to $format was refused " +
+                        "(${NativeInodeWorkerDiagnostic.describe(status, diagnostic)}).",
+                )
+            }
+        }
+
+    internal fun nativeHardlinkCompatibleRuntime(runtime: ExecutionRuntime): ExecutionRuntime =
+        if (runtime == ExecutionRuntime.PROOT && hasNativeInodeV4()) ExecutionRuntime.PROROOT else runtime
+
+    internal fun setNativeHardlinkBatch(runtime: ExecutionRuntime, begin: Boolean): Unit =
+        NativeLaunchAdmission.withAdmission(context.filesDir) {
+            if (nativeHardlinkOption(runtime) != INODE_V4_OPTION) return@withAdmission
+            requireExclusiveAppUid()
+            val operation = if (begin) "begin" else "end"
+            val root = nativeMetadataRootPath
+            val status = NativeLaunchAdmission.runWorker(
+                context.filesDir, prorootBinaryPath, NativeStartupBridge.INODE_FORMAT_BATCH, listOf(root, operation),
+            )
+            if (status != 0) {
+                throw StartupCommandTerminationException("Native hardlink batch $operation was refused (status=$status).")
+            }
+        }
+
     internal fun recoverGatewayProcess(pid: Int): GatewayProcessOwnership? =
         GatewayProcessOwnership.recover(pid, context.filesDir)
 
@@ -141,22 +216,26 @@ class ProrootManager(
 
     internal fun retireRequiredGatewayProcess(pid: Int, receiptName: String): Boolean =
         NativeLaunchAdmission.withAdmission(context.filesDir) {
-            if (retireGatewayProcessFromPreviousBoot(receiptName)) return@withAdmission true
-            val owned = runCatching { recoverRequiredGatewayProcess(pid, receiptName) }.getOrNull()
-            if (owned != null) {
-                try {
-                    if (owned.terminate()) {
-                        check(owned.release()) { "Gateway completion proof changed before release." }
-                        return@withAdmission true
-                    }
-                } finally {
-                    owned.closeInspection()
-                }
-            }
-            retireAbandonedGatewayProcess(pid, receiptName)
+            tryRetireOwnedGateway(pid, receiptName) ||
+                proveAbandonedGatewayProcess(pid, receiptName) == GatewayReceiptProof.RETIRED
         }
 
+    private fun tryRetireOwnedGateway(pid: Int, receiptName: String): Boolean {
+        if (retireGatewayProcessFromPreviousBoot(receiptName)) return true
+        val owned = runCatching { recoverRequiredGatewayProcess(pid, receiptName) }.getOrNull() ?: return false
+        return try {
+            if (!owned.terminate()) return false
+            check(owned.release()) { "Gateway completion proof changed before release." }
+            true
+        } finally {
+            owned.closeInspection()
+        }
+    }
+
     internal fun retireAbandonedGatewayProcess(pid: Int, receiptName: String): Boolean =
+        proveAbandonedGatewayProcess(pid, receiptName) == GatewayReceiptProof.RETIRED
+
+    private fun proveAbandonedGatewayProcess(pid: Int, receiptName: String): GatewayReceiptProof =
         NativeLaunchAdmission.withAdmission(context.filesDir) {
             check(pid > 1 && StartupCommandRecovery.gatewayReceiptBootId(receiptName) == startupCommandBootId) {
                 "Required Gateway receipt reference is invalid."
@@ -175,14 +254,16 @@ class ProrootManager(
                 ),
             )
             when (status) {
-                0 -> true // Exact claim retired under kernel exclusion; historical exit remains unknown.
-                75 -> false
+                0 -> GatewayReceiptProof.RETIRED // Historical exit remains unknown.
+                75 -> GatewayReceiptProof.UID_CAPACITY
+                76 -> GatewayReceiptProof.PROOF_DEADLINE
+                77 -> GatewayReceiptProof.PROOF_CHANGED
                 else -> throw StartupCommandTerminationException("Gateway writer proof was refused (status=$status).")
             }
         }
 
     internal fun cleanupPreviousGatewayProcesses() = NativeLaunchAdmission.withAdmission(context.filesDir) {
-        GatewayProcessOwnership.cleanupPrevious(context.filesDir, ::retireRequiredGatewayProcess)
+        GatewayProcessOwnership.cleanupPrevious(context.filesDir, ::tryRetireOwnedGateway, ::proveAbandonedGatewayProcess)
     }
 
     data class CommandResult(
@@ -195,6 +276,7 @@ class ProrootManager(
     private class AppendedOutputLineObserver(
         private val input: InputStream,
         private val expectedLine: String,
+        private val onLine: ((String) -> Unit)?,
     ) : Closeable {
         private val readBuffer = ByteArray(4_096)
         private val lineBuffer = ByteArrayOutputStream(256)
@@ -229,6 +311,7 @@ class ProrootManager(
                 lineBuffer.toString(Charsets.UTF_8.name()),
                 "",
             ).trim()
+            onLine?.invoke(plain)
             if (plain == expectedLine) return true
             if (!plain.startsWith('└')) return false
             return plain.drop(1).trimStart() == expectedLine
@@ -283,16 +366,46 @@ class ProrootManager(
         private const val PLAYWRIGHT_CHROME_MARKER = ".playwright_chrome_path"
         const val OPENCLAW_NODE_BIN = "/usr/local/bin/node"
         const val OPENCLAW_ENTRYPOINT = "/usr/local/lib/node_modules/openclaw/openclaw.mjs"
+        internal const val OPENCLAW_COMPILE_CACHE_BASE = "/root/.cache/node-compile-cache"
+        private val CACHE_VERSION_SEGMENT = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+        // Raw Node preflights don't pass through openclaw.mjs. Start them and Doctor in
+        // the build-qualified cache the packaged launcher chooses for its Gateway workers.
+        @OptIn(ExperimentalStdlibApi::class)
+        internal fun openClawMaintenanceCompileCache(rootfsDir: File): String {
+            val metadata = File(rootfsDir, "usr/local/lib/node_modules/openclaw/dist/build-info.json")
+            if (!metadata.isFile) return OPENCLAW_COMPILE_CACHE_BASE
+            val build = try {
+                JSONObject(metadata.readText())
+            } catch (_: IOException) {
+                return OPENCLAW_COMPILE_CACHE_BASE
+            } catch (_: JSONException) {
+                return OPENCLAW_COMPILE_CACHE_BASE
+            }
+            val version = build.opt("version") as? String ?: return OPENCLAW_COMPILE_CACHE_BASE
+            val id = build.opt("buildId") as? String ?: return OPENCLAW_COMPILE_CACHE_BASE
+            if (!CACHE_VERSION_SEGMENT.matches(version) || id.isBlank()) return OPENCLAW_COMPILE_CACHE_BASE
+            val marker = MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).toHexString(0, 8)
+            return "$OPENCLAW_COMPILE_CACHE_BASE/openclaw/$version/$marker"
+        }
         private const val CODEX_PLUGINS_BASE = "/root/.openclaw/andclaw-bundled-plugins/npm/node_modules"
         private const val CODEX_VENDOR_SUFFIX = "@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl"
         const val OPENCLAW_CODEX_APP_SERVER_BIN_FALLBACK = "$CODEX_PLUGINS_BASE/$CODEX_VENDOR_SUFFIX/codex/codex"
         const val OPENCLAW_CODEX_APP_SERVER_PATH_DIR_FALLBACK = "$CODEX_PLUGINS_BASE/$CODEX_VENDOR_SUFFIX/path"
         const val OPENCLAW_CODEX_APP_SERVER_WRAPPER = "/root/.openclaw/andclaw-codex-app-server.sh"
+        internal val codexAppServerSandbox: String
+            get() = if (IsolatedCodexRuntimeAssets.enabled) "workspace-write" else "danger-full-access"
         const val OPENCLAW_OWNERSHIP_DIAGNOSTICS_GUEST_PATH =
             "/root/.andclaw-openclaw-ownership-diagnostics.cjs"
         const val CODEX_RUST_LOG_PATH = "/root/.openclaw/agents/main/agent/codex-home/codex-rust.log"
         const val CODEX_RUST_LOG_FILTER =
             "info,codex_api::endpoint::responses=debug,codex_api::sse::responses=debug,codex_app_server=debug"
+        internal const val DOCTOR_ACCOUNT_RECOVERY_ASSET = "openclaw-doctor-account-recovery.cjs"
+        internal const val DOCTOR_ACCOUNT_RECOVERY_LOADED = "[andClaw] Doctor Codex account recovery loaded."
+
+        internal fun requiresDoctorAccountRecovery(version: String?): Boolean =
+            version == "2026.11.5" || version == "2026.11.6" || version == "2026.11.9"
+
         const val GUEST_HOOK_LIB_PATH = "/root/.proroot/libproroot-runtime.so"
 
         const val GUEST_VFORK_SHIM_PATH = "/root/.proroot/libvfork_shim.so"
@@ -301,6 +414,9 @@ class ProrootManager(
         const val PROROOT_RUNTIME_LIB = "libproroot-runtime.so"
         const val PROROOT_BRIDGE_LIB = "libproroot-bridge.so"
         const val PROROOT_LINKER_LIB = "libproroot-linker.so"
+        private const val ROOTFS_DIR_NAME = "rootfs"
+        private const val LEGACY_LINK_OPTION = "--link2symlink"
+        private const val INODE_V4_OPTION = "--inode-v4"
 
         internal val BUNDLED_ROOTFS_OS_RELEASE = """
             PRETTY_NAME="Ubuntu 24.04.3 LTS"
@@ -393,6 +509,9 @@ class ProrootManager(
     val codexAppServerBin: String get() = resolveCodexPaths().bin
     val codexAppServerPathDir: String get() = resolveCodexPaths().pathDir
 
+    internal fun prepareIsolatedCodexRuntime(): String? =
+        if (IsolatedCodexRuntimeAssets.enabled) IsolatedCodexRuntimeAssets.install(context, rootfsDir) else null
+
     /** 실행용 바이너리 디렉토리 (legacy proot용) */
     private val binDir: File
         get() = File(context.filesDir, "bin")
@@ -423,7 +542,11 @@ class ProrootManager(
         }
 
     val rootfsDir: File
-        get() = File(context.filesDir, "rootfs")
+        get() = File(context.filesDir, ROOTFS_DIR_NAME)
+
+    // Canonicalize only the owned parent: the worker must reject a rootfs symlink.
+    private val nativeMetadataRootPath: String
+        get() = File(context.filesDir.canonicalFile, ROOTFS_DIR_NAME).path
 
     internal fun foreignPrivateLeaseOwnerProbe(): ((Int, String) -> Boolean)? =
         OpenClawAgentLeaseRecovery.foreignPrivateOwnerProbe(context, rootfsDir)
@@ -895,84 +1018,99 @@ class ProrootManager(
     val shmDir: File
         get() = File(context.cacheDir, "shm").apply { mkdirs() }
 
-    fun buildProrootCommand(
-        command: String,
-        runtime: ExecutionRuntime = currentRuntime,
-    ): List<String> {
-        if (runtime == ExecutionRuntime.PROOT) {
-            return listOf(
-                prootBinaryPath,
-                "-r", rootfsDir.absolutePath,
-                "-b", "/dev",
-                "-b", "/proc",
-                "-b", "/sys",
-                "-b", "/dev/urandom:/dev/random",
-                "-b", "${shmDir.absolutePath}:/dev/shm",
-                "-0",
-                "-w", "/root",
-                "--link2symlink",
-                "/bin/sh", "-c", command,
-            )
+    private fun hasNativeInodeV4(): Boolean {
+        fun entry(path: Path): BasicFileAttributes? = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            null
+        } catch (failure: IOException) {
+            throw StartupCommandTerminationException("Cannot inspect native hardlink metadata at $path.").apply {
+                initCause(failure)
+            }
         }
-        return listOf(
-            prorootBinaryPath,
-            "-r", rootfsDir.absolutePath,
-            "-b", "/dev:/dev",
-            "-b", "/proc:/proc",
-            "-b", "/sys:/sys",
-            "-b", "/dev/urandom:/dev/random",
-            "-b", "${shmDir.absolutePath}:/dev/shm",
-            "-w", "/root",
-            "--link2symlink",    // Android 파일시스템에서 hardlink→symlink 변환
-            "/bin/sh", "-c", command,
-        )
+        fun directoryPresent(path: Path): Boolean {
+            val attrs = entry(path) ?: return false
+            if (!attrs.isDirectory) {
+                throw StartupCommandTerminationException("Native hardlink metadata path is not a directory: $path.")
+            }
+            return true
+        }
+        val root = rootfsDir.toPath()
+        if (!directoryPresent(root)) return false
+        val outer = root.resolve(".proroot-meta")
+        if (!directoryPresent(outer)) return false
+        val active = directoryPresent(outer.resolve(".inode-v4"))
+        val fence = entry(outer.resolve(".groups.lock"))
+        if (if (active) fence?.isDirectory != true else fence != null && !fence.isRegularFile) {
+            throw StartupCommandTerminationException("Native hardlink metadata format fence disagrees with its active directory.")
+        }
+        // Select the layout only. Native verifies its identity and pending state
+        // under the metadata OFD lock, including a pending mark from a live writer.
+        return active
     }
+
+    private fun nativeHardlinkOption(runtime: ExecutionRuntime): String {
+        if (!hasNativeInodeV4()) return LEGACY_LINK_OPTION
+        if (runtime == ExecutionRuntime.PROOT) {
+            throw StartupCommandTerminationException("PRoot requires a guarded export of native hardlink metadata to v3.")
+        }
+        return INODE_V4_OPTION
+    }
+
+    private fun requireNativeHardlinkRoute(command: List<String>) {
+        val runtime = when (command.firstOrNull()) {
+            prootBinaryPath -> ExecutionRuntime.PROOT
+            prorootBinaryPath -> ExecutionRuntime.PROROOT
+            else -> throw StartupCommandTerminationException("Guest launch has no recognized runtime.")
+        }
+        if (command.getOrNull(1) != "-r" || command.getOrNull(2) != rootfsDir.absolutePath ||
+            command.firstOrNull { it == LEGACY_LINK_OPTION || it == INODE_V4_OPTION } != nativeHardlinkOption(runtime)
+        ) {
+            throw StartupCommandTerminationException("Native hardlink metadata route changed before guest launch.")
+        }
+    }
+
+    fun buildProrootCommand(command: String, runtime: ExecutionRuntime = currentRuntime): List<String> =
+        buildGuestCommand(runtime, 3) {
+            add("/bin/sh")
+            add("-c")
+            add(command)
+        }
 
     fun buildProrootArgvCommand(
         argv: List<String>,
         runtime: ExecutionRuntime = currentRuntime,
     ): List<String> {
         require(argv.isNotEmpty()) { "argv must not be empty" }
-        if (runtime == ExecutionRuntime.PROOT) {
-            return buildList {
-                add(prootBinaryPath)
-                add("-r")
-                add(rootfsDir.absolutePath)
-                add("-b")
-                add("/dev")
-                add("-b")
-                add("/proc")
-                add("-b")
-                add("/sys")
-                add("-b")
-                add("/dev/urandom:/dev/random")
-                add("-b")
-                add("${shmDir.absolutePath}:/dev/shm")
-                add("-0")
-                add("-w")
-                add("/root")
-                add("--link2symlink")
-                addAll(argv)
-            }
-        }
-        return buildList {
-            add(prorootBinaryPath)
+        return buildGuestCommand(runtime, argv.size) { addAll(argv) }
+    }
+
+    private inline fun buildGuestCommand(
+        runtime: ExecutionRuntime,
+        argumentCount: Int,
+        appendCommand: MutableList<String>.() -> Unit,
+    ): List<String> {
+        val hardlinkOption = nativeHardlinkOption(runtime)
+        val useProot = runtime == ExecutionRuntime.PROOT
+        return buildList((if (useProot) 17 else 16) + argumentCount) {
+            add(if (useProot) prootBinaryPath else prorootBinaryPath)
             add("-r")
             add(rootfsDir.absolutePath)
             add("-b")
-            add("/dev:/dev")
+            add(if (useProot) "/dev" else "/dev:/dev")
             add("-b")
-            add("/proc:/proc")
+            add(if (useProot) "/proc" else "/proc:/proc")
             add("-b")
-            add("/sys:/sys")
+            add(if (useProot) "/sys" else "/sys:/sys")
             add("-b")
             add("/dev/urandom:/dev/random")
             add("-b")
             add("${shmDir.absolutePath}:/dev/shm")
+            if (useProot) add("-0")
             add("-w")
             add("/root")
-            add("--link2symlink")
-            addAll(argv)
+            add(hardlinkOption)
+            appendCommand()
         }
     }
 
@@ -1005,9 +1143,13 @@ class ProrootManager(
                 "export OPENCLAW_CODEX_APP_SERVER_ARGS='app-server --listen stdio://' && " +
                 "export OPENCLAW_CODEX_APP_SERVER_MODE=yolo && " +
                 "export OPENCLAW_CODEX_APP_SERVER_APPROVAL_POLICY=never && " +
-                "export OPENCLAW_CODEX_APP_SERVER_SANDBOX=danger-full-access && " +
-                "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
-                "export NODE_COMPILE_CACHE=/root/.cache/node-compile-cache && " +
+                "export OPENCLAW_CODEX_APP_SERVER_SANDBOX=$codexAppServerSandbox && " +
+                (if (IsolatedCodexRuntimeAssets.enabled) {
+                    "export NODE_OPTIONS=\"--require /root/.openclaw-patch.js --require \${ANDCLAW_CODEX_VM_RUNTIME:?}/bin/gateway-lifetime.cjs\" && "
+                } else {
+                    "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && "
+                }) +
+                "export NODE_COMPILE_CACHE=$OPENCLAW_COMPILE_CACHE_BASE && " +
                 "mkdir -p /root/.openclaw/workspace && " +
                 "cd /root/.openclaw/workspace && " +
                 "openclaw gateway run",
@@ -1102,6 +1244,27 @@ class ProrootManager(
         }
     }
 
+    internal fun prepareDoctorAccountRecovery(
+        installedVersion: String? = OpenClawCodexModelScope.readInstalledOpenClawVersion(rootfsDir),
+    ): String? {
+        if (!requiresDoctorAccountRecovery(installedVersion)) return null
+        val directory = rootfsDir.resolve("root").toPath()
+        check(Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            "OpenClaw Doctor recovery directory is not a private directory."
+        }
+        val destination = directory.resolve(".andclaw-doctor-account-recovery.cjs")
+        val temporary = Files.createTempFile(directory, ".andclaw-doctor-", ".tmp")
+        try {
+            context.assets.open(DOCTOR_ACCOUNT_RECOVERY_ASSET).use { input ->
+                Files.newOutputStream(temporary).use { output -> input.copyTo(output) }
+            }
+            Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
+        return "/root/${destination.fileName}"
+    }
+
     /**
      * proroot 안에서 명령을 실행하고 종료코드/출력을 반환한다.
      */
@@ -1124,10 +1287,10 @@ class ProrootManager(
         var receipt: File? = null
         var ownedCommand: SupervisedCommand? = null
         return try {
-            val initialCommand = buildProrootCommand(command, runtime)
-            rawCmd = initialCommand
-            val baseCommand = if (wrapInHostShell) buildHostShellWrappedCommand(initialCommand) else initialCommand
             val process = NativeLaunchAdmission.withAdmission(context.filesDir) {
+                val initialCommand = buildProrootCommand(command, runtime)
+                rawCmd = initialCommand
+                val baseCommand = if (wrapInHostShell) buildHostShellWrappedCommand(initialCommand) else initialCommand
                 val launchCommand = if (startupLifetime != null) {
                     startupLifetime.ensureActive()
                     val created = File.createTempFile(
@@ -1157,7 +1320,7 @@ class ProrootManager(
                 }
                 android.util.Log.d("ProrootManager", "exec: cmd_size=${launchCommand.size} cmd=${launchCommand.map { "[$it]" }}")
                 android.util.Log.d("ProrootManager", "exec: PROROOT_LIB_PATH=${pb.environment()["PROROOT_LIB_PATH"]}")
-                if (startupLifetime == null) startNativeProcess(pb) else {
+                if (startupLifetime == null) NativeLaunchAdmission.start(pb, context.filesDir) else {
                     startupLifetime.launch(pb, checkNotNull(receipt), context.filesDir).also { ownedCommand = it }.process
                 }
             }
@@ -1173,7 +1336,7 @@ class ProrootManager(
                 require(successfulOutputGraceMs >= 0) {
                     "Successful output completion grace must not be negative."
                 }
-                AppendedOutputLineObserver(checkNotNull(tempOutputFile).inputStream(), expectedLine)
+                AppendedOutputLineObserver(checkNotNull(tempOutputFile).inputStream(), expectedLine, startupLifetime.onOutputLine)
             }
             var completionObservedAtNanos: Long? = null
             val finished = try {
@@ -1292,14 +1455,16 @@ class ProrootManager(
         runtime: ExecutionRuntime = currentRuntime,
     ): CommandResult? {
         return try {
-            val rawCmd = buildProrootArgvCommand(argv, runtime)
-            val cmd = if (wrapInHostShell) buildHostShellWrappedCommand(rawCmd) else rawCmd
-            val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-                .redirectInput(devNull)
-            applyEnvironment(pb.environment(), extraEnv, runtime)
-            android.util.Log.d("ProrootManager", "exec(argv): cmd_size=${cmd.size} cmd=${cmd.map { "[$it]" }}")
-            android.util.Log.d("ProrootManager", "exec(argv): PROROOT_LIB_PATH=${pb.environment()["PROROOT_LIB_PATH"]}")
-            val process = startNativeProcess(pb)
+            val process = NativeLaunchAdmission.withAdmission(context.filesDir) {
+                val rawCmd = buildProrootArgvCommand(argv, runtime)
+                val cmd = if (wrapInHostShell) buildHostShellWrappedCommand(rawCmd) else rawCmd
+                val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+                    .redirectInput(devNull)
+                applyEnvironment(pb.environment(), extraEnv, runtime)
+                android.util.Log.d("ProrootManager", "exec(argv): cmd_size=${cmd.size} cmd=${cmd.map { "[$it]" }}")
+                android.util.Log.d("ProrootManager", "exec(argv): PROROOT_LIB_PATH=${pb.environment()["PROROOT_LIB_PATH"]}")
+                NativeLaunchAdmission.start(pb, context.filesDir)
+            }
             runCatching { process.outputStream.close() }
 
             val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)

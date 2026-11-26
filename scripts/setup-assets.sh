@@ -37,6 +37,12 @@ NODEJS_URL="https://nodejs.org/dist/$NODEJS_VERSION/node-$NODEJS_VERSION-linux-a
 PLAYWRIGHT_VERSION="1.49.1"
 BUNDLE_FINGERPRINT_NEEDS_UPDATE="false"
 FORCE_OPENCLAW_REBUILD="${FORCE_OPENCLAW_REBUILD:-false}"
+# Repairs can pin the host and its managed plugins while their npm latest tags move independently.
+OPENCLAW_RELEASE_SPEC="${OPENCLAW_RELEASE_SPEC:-latest}"
+if [[ "$OPENCLAW_RELEASE_SPEC" != latest && ! "$OPENCLAW_RELEASE_SPEC" =~ ^[0-9]{4}\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+    echo "Invalid OpenClaw release: $OPENCLAW_RELEASE_SPEC" >&2
+    exit 1
+fi
 
 echo "============================================"
 echo "  andClaw - 빌드 준비 (assets 번들)"
@@ -297,11 +303,11 @@ extract_json_version() {
 }
 
 get_openclaw_registry_latest_version() {
-    curl -fsSL "https://registry.npmjs.org/openclaw/latest" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -1
+    curl -fsSL "https://registry.npmjs.org/openclaw/$OPENCLAW_RELEASE_SPEC" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -1
 }
 
 get_codex_latest_version() {
-    curl -fsSL "https://registry.npmjs.org/@openclaw%2Fcodex/latest" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -1
+    curl -fsSL "https://registry.npmjs.org/@openclaw%2Fcodex/$OPENCLAW_RELEASE_SPEC" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p' | head -1
 }
 
 correction_release_base() {
@@ -364,6 +370,10 @@ if [ -f "$OPENCLAW_TAR" ]; then
 fi
 OPENCLAW_REGISTRY_LATEST_VERSION="$(get_openclaw_registry_latest_version 2>/dev/null || true)"
 CODEX_LATEST_VERSION="$(get_codex_latest_version 2>/dev/null || true)"
+if [[ "$OPENCLAW_RELEASE_SPEC" != latest && ( "$OPENCLAW_REGISTRY_LATEST_VERSION" != "$OPENCLAW_RELEASE_SPEC" || "$CODEX_LATEST_VERSION" != "$OPENCLAW_RELEASE_SPEC" ) ]]; then
+    echo "OpenClaw and @openclaw/codex must both publish the exact requested version: $OPENCLAW_RELEASE_SPEC" >&2
+    exit 1
+fi
 OPENCLAW_LATEST_VERSION=""
 if [ -n "$OPENCLAW_REGISTRY_LATEST_VERSION" ] && [ -n "$CODEX_LATEST_VERSION" ]; then
     if [ "$OPENCLAW_REGISTRY_LATEST_VERSION" = "$CODEX_LATEST_VERSION" ]; then
@@ -384,6 +394,8 @@ if [ "$FORCE_OPENCLAW_REBUILD" = "true" ]; then
     OPENCLAW_BUILD_REASON="강제 재빌드 요청"
 elif [ ! -f "$OPENCLAW_TAR" ]; then
     OPENCLAW_BUILD_REASON="tar.gz.bin 파일 없음"
+elif [ -z "$OPENCLAW_ASSET_VERSION" ]; then
+    OPENCLAW_BUILD_REASON="OpenClaw 패키지 버전 확인 불가"
 elif [ -n "$OPENCLAW_ASSET_VERSION" ] && [ -n "$OPENCLAW_LATEST_VERSION" ] && [ "$OPENCLAW_ASSET_VERSION" != "$OPENCLAW_LATEST_VERSION" ]; then
     OPENCLAW_BUILD_REASON="호환 버전 동기화 필요 ($OPENCLAW_ASSET_VERSION -> $OPENCLAW_LATEST_VERSION)"
 elif [ -z "$OPENCLAW_LATEST_VERSION" ]; then
@@ -397,7 +409,9 @@ if [ "$FORCE_OPENCLAW_REBUILD" != "true" ] && [ -n "$OPENCLAW_BUILD_REASON" ] &&
         OPENCLAW_BUILD_REASON=""
         BUNDLE_FINGERPRINT_NEEDS_UPDATE="true"
 
-        if [ -n "$OPENCLAW_ASSET_VERSION" ] && [ -n "$OPENCLAW_LATEST_VERSION" ] && [ "$OPENCLAW_ASSET_VERSION" != "$OPENCLAW_LATEST_VERSION" ]; then
+        if [ -z "$OPENCLAW_ASSET_VERSION" ]; then
+            OPENCLAW_BUILD_REASON="캐시의 OpenClaw 패키지 버전 확인 불가"
+        elif [ -n "$OPENCLAW_LATEST_VERSION" ] && [ "$OPENCLAW_ASSET_VERSION" != "$OPENCLAW_LATEST_VERSION" ]; then
             OPENCLAW_BUILD_REASON="캐시 호환 버전 동기화 필요 ($OPENCLAW_ASSET_VERSION -> $OPENCLAW_LATEST_VERSION)"
         else
             echo "   OpenClaw 캐시 복원 성공"
@@ -443,7 +457,7 @@ else
         echo "   베이스 이미지 재사용: $BUILDER_IMAGE"
     fi
 
-    docker run --platform linux/arm64 -i --name andclaw-openclaw-builder "$BUILDER_IMAGE" bash -c "
+    docker run --platform linux/arm64 -i --name andclaw-openclaw-builder -e "OPENCLAW_RELEASE_SPEC=$OPENCLAW_RELEASE_SPEC" "$BUILDER_IMAGE" bash -c "
         set -e
 
         echo '--- Installing OpenClaw ---'
@@ -504,7 +518,7 @@ const packageNames = [
 const specs = packageNames.map((packageName) => {
   const pluginVersion = execFileSync(
     'npm',
-    ['view', packageName + '@latest', 'version'],
+    ['view', packageName + '@' + process.env.OPENCLAW_RELEASE_SPEC, 'version'],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
   ).trim();
   const pluginBaseVersion = correctionReleaseBase(pluginVersion);

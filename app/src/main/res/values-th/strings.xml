@@ -31,6 +31,7 @@
     <string name="step_configuring_rootfs">กำลังตั้งค่า…</string>
     <string name="step_extracting_nodejs">กำลังติดตั้งส่วนประกอบ…</string>
     <string name="step_installing_tools">กำลังติดตั้งเครื่องมือ…</string>
+    <string name="step_preparing_openclaw">กำลังเตรียมข้อมูลเมตาและล้างเครื่องมือ AI เวอร์ชันก่อนหน้า…</string>
     <string name="step_installing_openclaw">กำลังติดตั้งเครื่องมือ AI…</string>
     <string name="step_installing_chromium">กำลังติดตั้งเบราว์เซอร์…</string>
     <string name="step_applying_patches">กำลังเตรียมไฟล์…</string>
@@ -191,6 +192,9 @@
     <string name="settings_openclaw_doctor_fix">ซ่อมแซมการตั้งค่า OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_run">เรียกใช้การซ่อมแซม OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_running">กำลังทำงาน…</string>
+    <string name="settings_openclaw_doctor_backup">กำลังสำรองข้อมูลเดิม…</string>
+    <string name="settings_openclaw_doctor_config">กำลังตรวจสอบการตั้งค่า…</string>
+    <string name="settings_openclaw_doctor_checks">กำลังตรวจสอบและซ่อมแซม OpenClaw…</string>
     <string name="settings_openclaw_doctor_fix_success">ซ่อมแซม OpenClaw เรียบร้อยแล้ว</string>
     <string name="settings_openclaw_doctor_fix_failed">ซ่อมแซม OpenClaw ไม่สำเร็จ</string>
 

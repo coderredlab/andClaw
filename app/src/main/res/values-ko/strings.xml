@@ -34,6 +34,7 @@
     <string name="step_configuring_rootfs">구성 중…</string>
     <string name="step_extracting_nodejs">구성 요소 설치 중…</string>
     <string name="step_installing_tools">도구 설치 중…</string>
+    <string name="step_preparing_openclaw">메타데이터 준비 및 이전 AI 엔진 정리 중…</string>
     <string name="step_installing_openclaw">AI 엔진 설치 중…</string>
     <string name="step_installing_chromium">브라우저 설치 중…</string>
     <string name="step_applying_patches">파일 준비 중…</string>
@@ -202,6 +203,9 @@
     <string name="settings_openclaw_doctor_fix">OpenClaw 설정 복구</string>
     <string name="settings_openclaw_doctor_fix_run">OpenClaw 복구 실행</string>
     <string name="settings_openclaw_doctor_fix_running">실행 중…</string>
+    <string name="settings_openclaw_doctor_backup">원본 데이터 백업 중…</string>
+    <string name="settings_openclaw_doctor_config">설정 확인 중…</string>
+    <string name="settings_openclaw_doctor_checks">OpenClaw 진단 및 복구 중…</string>
     <string name="settings_openclaw_doctor_fix_success">OpenClaw 복구가 완료되었습니다</string>
     <string name="settings_openclaw_doctor_fix_failed">OpenClaw 복구에 실패했습니다</string>
 

@@ -57,6 +57,7 @@ import com.coderred.andclaw.receiver.GatewayWatchdogReceiver
 import com.coderred.andclaw.data.GatewayStatus
 import com.coderred.andclaw.data.SetupStep
 import com.coderred.andclaw.ui.navigation.AndClawNavGraph
+import com.coderred.andclaw.ui.component.KeepScreenOnEffect
 import com.coderred.andclaw.service.GatewayService
 import com.coderred.andclaw.ui.theme.AndClawTheme
 import com.google.android.play.core.review.ReviewInfo
@@ -165,6 +166,10 @@ class MainActivity : ComponentActivity() {
                     val scope = rememberCoroutineScope()
                     val lifecycleOwner = LocalLifecycleOwner.current
                     var resumeSignal by remember { mutableStateOf(0) }
+                    KeepScreenOnEffect(
+                        enabled = startupOpenClawUpdateRunning ||
+                            startupUpdateStatus == StartupBundleUpdateStatus.UPDATING,
+                    )
 
                     DisposableEffect(lifecycleOwner) {
                         val observer = LifecycleEventObserver { _, event ->
@@ -443,20 +448,25 @@ class MainActivity : ComponentActivity() {
                             },
                             text = {
                                 Column {
-                                    LinearProgressIndicator(
-                                        progress = { safeProgress },
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(6.dp)
-                                            .clip(RoundedCornerShape(3.dp)),
-                                    )
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Text(
-                                        text = "${(safeProgress * 100).toInt()}%",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
+                                    val progressModifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                    if (setupState.currentStep.isProgressIndeterminate) {
+                                        LinearProgressIndicator(modifier = progressModifier)
+                                    } else {
+                                        LinearProgressIndicator(
+                                            progress = { safeProgress },
+                                            modifier = progressModifier,
+                                        )
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(
+                                            text = "${(safeProgress * 100).toInt()}%",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
                                 }
                             },
                         )
@@ -809,21 +819,26 @@ private fun startupBundleUpdateScreen(
                     style = MaterialTheme.typography.titleMedium,
                 )
             }
-            LinearProgressIndicator(
-                progress = { safeProgress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 16.dp)
-                    .height(6.dp)
-                    .clip(RoundedCornerShape(3.dp)),
-            )
-            Text(
-                text = "${(safeProgress * 100).toInt()}%",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.padding(top = 12.dp),
-            )
+            val progressModifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 16.dp)
+                .height(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+            if (step.isProgressIndeterminate) {
+                LinearProgressIndicator(modifier = progressModifier)
+            } else {
+                LinearProgressIndicator(
+                    progress = { safeProgress },
+                    modifier = progressModifier,
+                )
+                Text(
+                    text = "${(safeProgress * 100).toInt()}%",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 12.dp),
+                )
+            }
         }
     }
 }

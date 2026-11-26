@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -222,8 +223,10 @@ internal class GatewayProcessOwnership private constructor(
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
             while (record()?.startsWith("ready-v1\n") != true) {
                 if (System.nanoTime() >= deadline || process?.isAlive == false) return false
+                if (process == null && recordedSupervisorGone()) return terminationConfirmed()
                 Thread.sleep(25)
             }
+            if (process == null && recordedSupervisorGone()) return terminationConfirmed()
             // Both sides pin this inode and the native header binds its identity.
             // Never signal a recycled PID or guess a process group/UID tree.
             android.system.Os.lseek(requestFd, 0, android.system.OsConstants.SEEK_SET)
@@ -231,10 +234,16 @@ internal class GatewayProcessOwnership private constructor(
             android.system.Os.write(requestFd, buffer, 0, 1)
             while (!terminationConfirmed()) {
                 if (System.nanoTime() >= deadline) return false
+                if (process == null && recordedSupervisorGone()) return terminationConfirmed()
                 Thread.sleep(25)
             }
             true
         }.getOrDefault(false)
+
+    // Inaccessible proc is not proof of absence, and cannot invalidate a pinned STOP capability.
+    private fun recordedSupervisorGone(): Boolean = runCatching {
+        readProcessStat(pid)?.let { it.first == startTicks && it.second != 'Z' } != true
+    }.getOrDefault(false)
 
     /** A pinned STOP capability is not permission to attach to an answering endpoint. */
     @Synchronized
@@ -471,11 +480,16 @@ internal class GatewayProcessOwnership private constructor(
                             ) { "Previous-boot receipt contains unrelated data." }
                         } else {
                             val header = text.substringBefore('\n').split(':')
+                            // Android filesystem device numbers can change on reboot.
+                            // Keep historical inode checks; matchesPinned binds unlink
+                            // to the current boot's device/inode and private directory.
                             check(header.size == 8 && header[0] == "gateway-v1" && header[1] == previousBoot &&
                                 header[2].toIntOrNull()?.let { it > 1 } == true &&
                                 header[3].toLongOrNull()?.let { it > 0 } == true &&
-                                matchesGatewayStatIdentity(header[4], header[5], checkNotNull(receiptIdentity)) &&
-                                (requestIdentity == null || matchesGatewayStatIdentity(header[6], header[7], requestIdentity))
+                                header[4].toULongOrNull() != null &&
+                                header[5] == java.lang.Long.toUnsignedString(checkNotNull(receiptIdentity).st_ino) &&
+                                (requestIdentity == null || (header[6].toULongOrNull() != null &&
+                                    header[7] == java.lang.Long.toUnsignedString(requestIdentity.st_ino)))
                             ) { "Previous-boot receipt boot/inode identity changed." }
                         }
                     }
@@ -570,11 +584,16 @@ internal class GatewayProcessOwnership private constructor(
             return null
         }
 
-        fun cleanupPrevious(files: File, retire: (Int, String) -> Boolean) {
+        fun cleanupPrevious(
+            files: File,
+            retireOwned: (Int, String) -> Boolean,
+            proveAbandoned: (Int, String) -> GatewayReceiptProof,
+        ) {
             val bootId = StartupCommandRecovery.readBootId()
             val receipts = directory(files).listFiles {
                 file -> file.name.startsWith("gateway-$bootId-") && file.name.endsWith(".receipt")
             } ?: throw IllegalStateException("Gateway ownership receipts cannot be inspected.")
+            var unconfirmed: MutableList<Pair<Int, String>>? = null
             for (receipt in receipts) {
                 // The native retirement path also covers a crash after stop
                 // unlink. It validates this untrusted PID against the pinned record.
@@ -592,7 +611,16 @@ internal class GatewayProcessOwnership private constructor(
                 } finally {
                     android.system.Os.close(fd)
                 }
-                check(retire(pid, receipt.name)) { "Previous Gateway tree termination could not be confirmed." }
+                if (!retireOwned(pid, receipt.name)) {
+                    val remaining = unconfirmed ?: mutableListOf<Pair<Int, String>>().also { unconfirmed = it }
+                    remaining.add(pid to receipt.name)
+                }
+            }
+            // A live supervisor for another receipt would itself make the UID proof busy.
+            // Request and reap all known supervisors before trying any broader proof.
+            unconfirmed?.forEach { (pid, receipt) ->
+                val proof = proveAbandoned(pid, receipt)
+                if (proof != GatewayReceiptProof.RETIRED) throw GatewayReceiptDeferred(proof, pid, receipt)
             }
             val remaining = checkNotNull(directory(files).listFiles())
             check(remaining.none { it.name.startsWith("gateway-$bootId-") && it.name.endsWith(".receipt.stop") }) {
@@ -601,6 +629,19 @@ internal class GatewayProcessOwnership private constructor(
         }
     }
 }
+
+internal enum class GatewayReceiptProof {
+    RETIRED,
+    UID_CAPACITY,
+    PROOF_DEADLINE,
+    PROOF_CHANGED,
+}
+
+internal class GatewayReceiptDeferred(
+    val proof: GatewayReceiptProof,
+    val supervisorPid: Int,
+    val receiptName: String,
+) : IllegalStateException("Previous Gateway tree termination could not be confirmed (${proof.name}).")
 
 /** Observations for an older, unsupervised launch; this never sends a signal. */
 internal class LegacyGatewayTree private constructor(private val identities: List<Identity>) {
@@ -753,10 +794,11 @@ const TERM_GRACE_MS = 5000;
 const FORCE_GRACE_MS = 2000;
 let phase = "read-scope-discovery";
 function fail() { throw new Error("Prior Gateway ownership could not be verified"); }
+$OPENCLAW_INSTALLED_MODULE_LISTING
 
 async function loadExport(prefix, name) {
   const found = new Set();
-  for (const file of fs.readdirSync(dist).filter(file => file.startsWith(prefix) && /\.(mjs|js)$/.test(file)).sort()) {
+  for (const file of installedModules(dist).filter(file => file.startsWith(prefix)).sort()) {
     const source = fs.readFileSync(path.join(dist, file), "utf8");
     const aliases = new Set();
     for (const match of source.matchAll(/export\s*\{([^}]+)\}/g)) {
@@ -812,18 +854,19 @@ try {
     const lockPaths = await loadExport("gateway-lock-", "resolveGatewayLockPaths");
     const readLockSync = await loadExport("gateway-lock-", "readLockPayloadSync");
     const statePath = await loadExport("openclaw-state-db.paths-", "resolveOpenClawStateSqlitePath");
-    const signalVerified = await loadExport("schtasks-", "signalVerifiedGatewayPidSync");
+    const signalVerified = await loadExport("gateway-processes-", "signalVerifiedGatewayPidSync");
     const readBirth = await loadExport("gateway-owner-lease-", "readGatewayLockProcessStartTime");
     const isAlive = await loadExport("pid-alive-", "isPidAlive");
     const audit = await loadExport("restart-logs-", "appendGatewayLifecycleAuditLog");
     const interactive = await loadExport("terminal-interactivity-", "isTerminalInteractive");
     const ordinaryStop = await loadExport("lifecycle-", "runDaemonStop");
-
+    installedModules(dist);
     const assertPolicy = () => {
       assertUpdateCurrent();
       assertMutationAllowed("stop the gateway", env);
       assertFallbackAllowed("unmanaged stop");
     };
+
     phase = "official-service-admission";
     assertUpdateCurrent();
     assertMutationAllowed("stop the gateway", env);
@@ -1018,9 +1061,11 @@ function findExportByName(moduleExports, targetName) {
   return null;
 }
 
+const distDir = resolveDistDir();
+const distModules = fs.readdirSync(distDir).filter(name => /\.(?:mjs|js)$/.test(name)).sort();
+
 async function importDistExport(prefix, exportName) {
-  const distDir = resolveDistDir();
-  const candidates = fs.readdirSync(distDir).filter((name) => name.startsWith(prefix) && (name.endsWith(".js") || name.endsWith(".mjs"))).sort();
+  const candidates = distModules.filter(name => name.startsWith(prefix));
   if (candidates.length === 0) {
     throw new Error("missing openclaw module: " + prefix);
   }
@@ -1042,37 +1087,47 @@ async function importDistExport(prefix, exportName) {
 }
 
 const removeChannelAllowFromStoreEntry = await importDistExport("pairing-store-", "removeChannelAllowFromStoreEntry");
-const withFileLock = await importDistExport("file-lock-", "withFileLock");
-
-const lockOptions = {
-  retries: {
-    retries: 10,
-    factor: 2,
-    minTimeout: 100,
-    maxTimeout: 10000,
-    randomize: true
-  },
-  stale: 30000
-};
-
 const channel = normalizeChannel(channelInput);
 const code = normalizeCode(codeInput);
-const pairingPath = resolvePairingPath(channel);
-let removedRequest = null;
+let removedRequest;
+if (process.env.DENY_STORE === "sqlite" || distModules.some(name => name.startsWith("pairing-store-sqlite-"))) {
+  const list = await importDistExport("pairing-store-", "listChannelPairingRequests");
+  const requestId = await importDistExport("pairing-store-model-", "resolveChannelPairingRequestId");
+  const dismiss = await importDistExport("pairing-store-", "dismissChannelPairingRequest");
+  const matches = (await list(channel)).filter(entry => entry.code === code);
+  if (matches.length > 1) throw new Error("ambiguous pairing code");
+  if (matches.length === 1) {
+    const request = matches[0];
+    const expectedId = requestId(channel, request);
+    const result = await dismiss({channel, accountId: request.meta?.accountId, requestId: expectedId});
+    if (result && (result.entry?.code !== code || requestId(channel, result.entry) !== expectedId)) {
+      throw new Error("pairing request identity changed");
+    }
+    removedRequest = result?.entry;
+  }
+} else {
+  removedRequest = await removeLegacyRequest(channel, code);
+}
 
-await ensureJsonFile(pairingPath, { version: 1, requests: [] });
-await withFileLock(pairingPath, lockOptions, async () => {
-  const store = await readPairingStore(pairingPath);
-  const requests = Array.isArray(store.requests) ? store.requests : [];
-  const index = requests.findIndex((request) => String(request?.code ?? "").trim().toUpperCase() === code);
-  if (index < 0) return;
-  removedRequest = requests[index] ?? null;
-  requests.splice(index, 1);
-  await writeJsonAtomic(pairingPath, {
-    version: 1,
-    requests
+async function removeLegacyRequest(channel, code) {
+  const withFileLock = await importDistExport("file-lock-", "withFileLock");
+  const lockOptions = {
+    retries: { retries: 10, factor: 2, minTimeout: 100, maxTimeout: 10000, randomize: true },
+    stale: 30000
+  };
+  const pairingPath = resolvePairingPath(channel);
+  let removed = null;
+  await ensureJsonFile(pairingPath, { version: 1, requests: [] });
+  await withFileLock(pairingPath, lockOptions, async () => {
+    const store = await readPairingStore(pairingPath);
+    const requests = Array.isArray(store.requests) ? store.requests : [];
+    const index = requests.findIndex(request => String(request?.code ?? "").trim().toUpperCase() === code);
+    if (index < 0) return;
+    [removed] = requests.splice(index, 1);
+    await writeJsonAtomic(pairingPath, { version: 1, requests });
   });
-});
+  return removed;
+}
 
 if (!removedRequest) {
   console.error("pairing_not_found");
@@ -1106,14 +1161,12 @@ const DIST_DIR = process.env.OPENCLAW_DIST_DIR || "/usr/local/lib/node_modules/o
 process.env.OPENCLAW_STATE_DIR = STATE_DIR;
 
 function resolveExportName(source, localName) {
-  const exportIndex = source.lastIndexOf("export {");
-  if (exportIndex < 0) return null;
-  const exportBlock = source.slice(exportIndex);
-  const aliasMatch = exportBlock.match(
-    new RegExp("\\b" + localName + "\\s+as\\s+([A-Za-z_][A-Za-z0-9_]*)\\b"),
-  );
-  if (aliasMatch) return aliasMatch[1];
-  if (new RegExp("\\b" + localName + "\\b").test(exportBlock)) return localName;
+  const bindings = source.match(/\bexport\s*\{([^{}]+)\}\s*;?\s*$/)?.[1];
+  if (!bindings) return null;
+  for (const entry of bindings.split(",")) {
+    const [local, exported = local] = entry.trim().split(/\s+as\s+/);
+    if (local === localName) return exported;
+  }
   return null;
 }
 
@@ -1411,10 +1464,18 @@ class ProcessManager(
         private const val DEFAULT_MEMORY_SEARCH_PROVIDER = "auto"
         private const val OPENCLAW_PATCH_VERSION = "openclaw-patch-v15-cancellation-provenance-diagnostics"
         private const val OPENCLAW_STARTUP_MAINTENANCE_VERSION = "v8"
+        private const val OPENCLAW_DOCTOR_ACCOUNT_MAINTENANCE_VERSION = "v9"
         private const val OPENCLAW_STARTUP_MAINTENANCE_MARKER =
             "root/.openclaw/.andclaw-startup-maintenance"
         private const val OPENCLAW_DOCTOR_COMPLETION_OUTPUT_LINE = "Doctor complete."
         private const val OPENCLAW_DOCTOR_CLEANUP_GRACE_MS = 10_000L
+        private const val OPENCLAW_STARTUP_DOCTOR_PROFILE_PATH =
+            "root/.andclaw-startup-doctor-profile.cjs"
+        private const val OPENCLAW_STARTUP_DOCTOR_PROFILE_GUEST_PATH =
+            "/root/.andclaw-startup-doctor-profile.cjs"
+        private val OPENCLAW_STARTUP_DOCTOR_PHASE_PATTERN = Regex(
+            """^\[gateway] startup trace: (doctor\.(?:maintenance\.(?:begin|preserve-original-state|finish|release)|config-flow|database-preflight|contributions|maintenance-ready)|cli\.bootstrap\.(?:state-schema|config-snapshot|legacy-state-migrations)) ([0-9]+(?:\.[0-9]+)?)ms total=[0-9.]+ms start=[0-9.]+ms$""",
+        )
         private const val OPENCLAW_EXEC_APPROVALS_LEGACY_PATH =
             "root/.openclaw/exec-approvals.json"
         private const val OPENCLAW_EXEC_APPROVALS_CLAIM_PATH =
@@ -1434,7 +1495,6 @@ class ProcessManager(
             "andclaw_session_participants_identity_staging"
         private const val CODEX_APP_SERVER_MODE = "yolo"
         private const val CODEX_APP_SERVER_APPROVAL_POLICY = "never"
-        private const val CODEX_APP_SERVER_SANDBOX = "danger-full-access"
         private const val CODEX_APP_SERVER_TRANSPORT = "stdio"
         private val CODEX_APP_SERVER_ARGS = listOf("app-server", "--listen", "stdio://")
         private val ANDCLAW_TRUSTED_OPENCLAW_PLUGIN_IDS = listOf(
@@ -1490,6 +1550,7 @@ class ProcessManager(
         val commands: StartupCommandLifetime = StartupCommandLifetime(),
         val listenerBound: CompletableDeferred<Unit> = CompletableDeferred(),
         var pendingSurvivor: GatewaySurvivorMetadata? = null,
+        var deferredGatewayRetirement: GatewayReceiptDeferred? = null,
     ) {
         fun hasPendingSurvivor(): Boolean = pendingSurvivor?.let {
             it.requiresGatewayTreeProof || it.gatewayTreeReceipt != null ||
@@ -1656,6 +1717,8 @@ class ProcessManager(
     val pairingRequests: StateFlow<List<PairingRequest>> = _pairingRequests.asStateFlow()
 
     private var pairingFileObserver: FileObserver? = null
+    private var pairingRefreshSignals: Channel<Unit>? = null
+    private var pairingRefreshJob: Job? = null
     private var lastChannelConfig: ChannelConfig = ChannelConfig()
     private var lastApiProvider: String = ""
     private var lastApiKey: String = ""
@@ -1719,7 +1782,12 @@ class ProcessManager(
         ) return@synchronized
         if (gatewayOwnership?.receipt?.name?.let { it != receipt } == true) return@synchronized
         val consumed = try {
-            prorootManager.validateRequiredGatewayProcess(pid, receipt)
+            val deferred = writer?.deferredGatewayRetirement
+            if (deferred != null && deferred.receiptName == receipt && deferred.supervisorPid == pid) {
+                prorootManager.retireRequiredGatewayProcess(pid, receipt)
+            } else {
+                prorootManager.validateRequiredGatewayProcess(pid, receipt)
+            }
         } catch (failure: Exception) {
             addLog("[andClaw] Gateway ownership reconciliation remains unconfirmed: ${failure.message}")
             false
@@ -2159,12 +2227,32 @@ class ProcessManager(
                     throw IllegalStateException(runtimeUnavailableMessage)
                 }
 
-                prorootManager.cleanupPreviousGatewayProcesses()
+                var retirementDeadline = 0L
+                var retirementRetries = 0
+                while (true) {
+                    try {
+                        prorootManager.cleanupPreviousGatewayProcesses()
+                        break
+                    } catch (deferred: GatewayReceiptDeferred) {
+                        addLog("[andClaw] Previous Gateway proof deferred: ${deferred.proof} (supervisor=${deferred.supervisorPid}).")
+                        val now = SystemClock.elapsedRealtime()
+                        if (retirementRetries == 0) retirementDeadline = now + 1_500L
+                        if (deferred.proof == GatewayReceiptProof.PROOF_CHANGED || retirementRetries == 2 ||
+                            now >= retirementDeadline
+                        ) throw deferred
+                        retirementRetries++
+                        // The scan releases native admission before waiting. Revalidate
+                        // the receipt and kernel exclusion on each bounded attempt.
+                        delay(150L)
+                        ensureStartupAttemptStillValid()
+                    }
+                }
                 ensureStartupAttemptStillValid()
                 val previousTree = if (proofRequired) null else LegacyGatewayTree.capture(attempt.pendingSurvivor?.pid)
                 attempt.commands.commitIfActive { ensurePatchFile() }
                 val legacyStopRequested = !proofRequired && requestPriorGatewayStop(
-                    attempt.pendingSurvivor?.runtime ?: runtimeSnapshot, attempt.commands,
+                    prorootManager.nativeHardlinkCompatibleRuntime(attempt.pendingSurvivor?.runtime ?: runtimeSnapshot),
+                    attempt.commands,
                 )
                 ensureStartupAttemptStillValid()
                 if (previousTree != null) {
@@ -2234,6 +2322,7 @@ class ProcessManager(
                 attempt.commands.commitIfActive {
                     prorootManager.prepareRuntime(runtimeSnapshot)
                     prorootManager.prepareRootfsTemporaryDirectories()
+                    prorootManager.reconcileNativeHardlinkMetadata(runtimeSnapshot)
                     val osReleaseRepair = runCatching { prorootManager.repairRootfsOsReleaseFiles() }.getOrNull()
                     if (osReleaseRepair?.changed == true) {
                         addLog("[andClaw] Rootfs OS release repaired before gateway start: ${osReleaseRepair.diagnosticSummary()}")
@@ -2241,6 +2330,8 @@ class ProcessManager(
                 }
                 ensureStartupAttemptStillValid()
                 runOpenClawStartupMigrationMaintenanceIfNeeded(runtimeSnapshot, attempt.commands)
+                ensureStartupAttemptStillValid()
+                val isolatedCodexRuntime = prorootManager.prepareIsolatedCodexRuntime()
                 ensureStartupAttemptStillValid()
 
                 // proot/proroot 명령어 구성
@@ -2267,7 +2358,8 @@ class ProcessManager(
                     put("OPENCLAW_CODEX_APP_SERVER_BIN", ProrootManager.OPENCLAW_CODEX_APP_SERVER_WRAPPER)
                     put("OPENCLAW_CODEX_APP_SERVER_MODE", CODEX_APP_SERVER_MODE)
                     put("OPENCLAW_CODEX_APP_SERVER_APPROVAL_POLICY", CODEX_APP_SERVER_APPROVAL_POLICY)
-                    put("OPENCLAW_CODEX_APP_SERVER_SANDBOX", CODEX_APP_SERVER_SANDBOX)
+                    put("OPENCLAW_CODEX_APP_SERVER_SANDBOX", ProrootManager.codexAppServerSandbox)
+                    if (isolatedCodexRuntime != null) put("ANDCLAW_CODEX_VM_RUNTIME", isolatedCodexRuntime)
                     put(
                         "OPENCLAW_CODEX_APP_SERVER_ARGS",
                         CODEX_APP_SERVER_ARGS.joinToString(" "),
@@ -2499,6 +2591,8 @@ class ProcessManager(
                             launchedProcess != null &&
                                 process === launchedProcess &&
                                 _gatewayState.value.pid == launchedPid
+                        val deferred = e as? GatewayReceiptDeferred
+                        attempt.deferredGatewayRetirement = deferred
                         val retainedNative = attempt.pendingSurvivor?.takeIf {
                             it.requiresGatewayTreeProof || it.gatewayTreeReceipt != null
                         }
@@ -2522,10 +2616,17 @@ class ProcessManager(
                         _gatewayState.value = _gatewayState.value.copy(
                             status = GatewayStatus.ERROR,
                             errorMessage = e.message,
-                            pid = if (ownsLaunchedProcess) _gatewayState.value.pid else retainedNative?.pid?.takeIf { it > 0 },
-                            requiresGatewayTreeProof = ownsLaunchedProcess || retainedNative != null,
-                            gatewayTreeReceipt = if (ownsLaunchedProcess) _gatewayState.value.gatewayTreeReceipt
-                                else retainedNative?.gatewayTreeReceipt,
+                            pid = when {
+                                ownsLaunchedProcess -> _gatewayState.value.pid
+                                retainedNative != null -> retainedNative.pid.takeIf { it > 0 }
+                                else -> deferred?.supervisorPid
+                            },
+                            requiresGatewayTreeProof = ownsLaunchedProcess || retainedNative != null || deferred != null,
+                            gatewayTreeReceipt = when {
+                                ownsLaunchedProcess -> _gatewayState.value.gatewayTreeReceipt
+                                retainedNative != null -> retainedNative.gatewayTreeReceipt
+                                else -> deferred?.receiptName
+                            },
                         )
                     }
                 }
@@ -3132,7 +3233,8 @@ class ProcessManager(
             try {
                 ensureOpenClawDirectoryPermissions()
 
-                val json = if (configFile.exists()) {
+                val hadConfig = configFile.exists()
+                val json = if (hadConfig) {
                     JSONObject(configFile.readText())
                 } else {
                     configFile.parentFile?.mkdirs()
@@ -3147,6 +3249,7 @@ class ProcessManager(
                         })
                     }
                 }
+                val originalConfig = if (hadConfig) json.toString(2) else null
 
                 // agents.defaults가 없으면 생성
                 val agents = json.optJSONObject("agents") ?: JSONObject().also { json.put("agents", it) }
@@ -3669,7 +3772,8 @@ class ProcessManager(
             }
 
                 if (changed) {
-                    configFile.writeText(json.toString(2))
+                    val updatedConfig = json.toString(2)
+                    if (updatedConfig != originalConfig) configFile.writeText(updatedConfig)
                 }
             } catch (e: Exception) {
                 addLog("[andClaw] Config update failed: ${e.message}")
@@ -3731,7 +3835,8 @@ class ProcessManager(
         synchronized(openClawConfigLock) {
             try {
                 ensureOpenClawDirectoryPermissions()
-                val json = if (configFile.exists()) {
+                val hadConfig = configFile.exists()
+                val json = if (hadConfig) {
                     JSONObject(configFile.readText())
                 } else {
                     configFile.parentFile?.mkdirs()
@@ -3746,6 +3851,7 @@ class ProcessManager(
                         })
                     }
                 }
+                val originalConfig = if (hadConfig) json.toString(2) else null
                 sanitizeKnownIncompatibleConfigKeys(json)
                 ensureGatewayAuthConfig(json)
                 val channels = json.optJSONObject("channels") ?: JSONObject().also { json.put("channels", it) }
@@ -3841,7 +3947,8 @@ class ProcessManager(
 
                 ensureManagedOpenClawPluginPolicy(json)
 
-                configFile.writeText(json.toString(2))
+                val updatedConfig = json.toString(2)
+                if (updatedConfig != originalConfig) configFile.writeText(updatedConfig)
             } catch (e: Exception) {
                 addLog("[andClaw] Channel config failed: ${e.message}")
             }
@@ -4131,8 +4238,8 @@ class ProcessManager(
             appServer.put("approvalPolicy", CODEX_APP_SERVER_APPROVAL_POLICY)
             changed = true
         }
-        if (appServer.optString("sandbox", "").trim().lowercase() != CODEX_APP_SERVER_SANDBOX) {
-            appServer.put("sandbox", CODEX_APP_SERVER_SANDBOX)
+        if (appServer.optString("sandbox", "").trim().lowercase() != ProrootManager.codexAppServerSandbox) {
+            appServer.put("sandbox", ProrootManager.codexAppServerSandbox)
             changed = true
         }
 
@@ -4535,8 +4642,7 @@ class ProcessManager(
         targetModel: String,
         openAiConnectionMode: OpenAiConnectionMode,
     ) {
-        val file = File(prorootManager.rootfsDir, "root/.openclaw/agents/main/sessions/sessions.json")
-        if (!file.exists()) return
+        val file = OpenAiCanonicalRuntimeState.legacySessionIndex(prorootManager.rootfsDir) ?: return
 
         runCatching {
             val root = JSONObject(file.readText())
@@ -5115,7 +5221,7 @@ class ProcessManager(
         put("PATH", "${prorootManager.codexAppServerPathDir}:/usr/local/bin:/usr/bin:/bin")
         put("LANG", "C.UTF-8")
         put("UV_USE_IO_URING", "0")
-        put("NODE_COMPILE_CACHE", "/root/.cache/node-compile-cache/startup-maintenance")
+        put("NODE_COMPILE_CACHE", ProrootManager.openClawMaintenanceCompileCache(prorootManager.rootfsDir))
         put("OPENCLAW_NO_RESPAWN", "1")
         put("ANDCLAW_OPENCLAW_OWNERSHIP_DIAGNOSTICS", "1")
         put("OPENCLAW_GATEWAY_STARTUP_TRACE", "1")
@@ -5436,7 +5542,10 @@ class ProcessManager(
                 addLog("[andClaw] Updated ${pluginMerge.mergedRecords} bundled plugin records before gateway startup.")
             }
         }
-        val expectedMarker = "$installedVersion:$OPENCLAW_STARTUP_MAINTENANCE_VERSION"
+        val needsAccountRecovery = ProrootManager.requiresDoctorAccountRecovery(installedVersion)
+        val maintenanceVersion = if (needsAccountRecovery) OPENCLAW_DOCTOR_ACCOUNT_MAINTENANCE_VERSION
+            else OPENCLAW_STARTUP_MAINTENANCE_VERSION
+        val expectedMarker = "$installedVersion:$maintenanceVersion"
         val markerFile = File(prorootManager.rootfsDir, OPENCLAW_STARTUP_MAINTENANCE_MARKER)
 
         val recoveredLeases = OpenClawAgentLeaseRecovery.recover(
@@ -5470,31 +5579,57 @@ class ProcessManager(
             )
         }
 
-        File(
-            prorootManager.rootfsDir,
-            "root/.cache/node-compile-cache/startup-maintenance",
-        ).mkdirs()
         runOpenClawExecApprovalsMigrationPreflightIfNeeded(runtime, maintenanceEnv, startupLifetime)
         startupLifetime?.ensureActive()
+        val profileFile = File(prorootManager.rootfsDir, OPENCLAW_STARTUP_DOCTOR_PROFILE_PATH)
+        val profileSource = buildOpenClawStartupDoctorProfileScript()
+        if (!profileFile.isFile || profileFile.readText() != profileSource) {
+            profileFile.writeText(profileSource)
+        }
+        val accountRecovery = if (needsAccountRecovery) {
+            " --require ${checkNotNull(prorootManager.prepareDoctorAccountRecovery(installedVersion))}"
+        } else ""
         addLog("[andClaw] Running stopped-writer OpenClaw startup maintenance...")
-        val command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
+        val doctorStartedAt = android.os.SystemClock.elapsedRealtime()
+        val command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js " +
+            "--require $OPENCLAW_STARTUP_DOCTOR_PROFILE_GUEST_PATH$accountRecovery' && " +
             "openclaw doctor --fix --non-interactive --no-workspace-suggestions 2>&1"
-        val result = prorootManager.executeWithResult(
-            command = command,
-            timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
-            extraEnv = maintenanceEnv,
-            captureViaTempFile = true,
-            runtime = runtime,
-            returnFailureDiagnostics = true,
-            startupLifetime = startupLifetime,
-            successfulOutputLine = startupLifetime?.let {
-                OPENCLAW_DOCTOR_COMPLETION_OUTPUT_LINE
-            },
-            successfulOutputGraceMs = startupLifetime?.let {
-                OPENCLAW_DOCTOR_CLEANUP_GRACE_MS
-            } ?: 0,
-        )
+        // Replaying already-completed maintenance needs ordinary inode durability:
+        // batch mode cannot reliably copy the existing SQLite snapshots.
+        val replayingCompletedMaintenance = needsAccountRecovery && markerFile.isFile &&
+            markerFile.readText().trim() == "$installedVersion:$OPENCLAW_STARTUP_MAINTENANCE_VERSION"
+        val batch = startupLifetime != null && runtime == ExecutionRuntime.PROROOT && !replayingCompletedMaintenance
+        if (batch) startupLifetime!!.commitIfActive {
+            prorootManager.setNativeHardlinkBatch(runtime, begin = true)
+        }
+        // The supervised command is released/reaped before executeWithResult
+        // returns. The native END worker independently proves writer exclusion,
+        // including cancellation paths where command-tree termination failed.
+        val batchEnd = AutoCloseable {
+            if (batch) prorootManager.setNativeHardlinkBatch(runtime, begin = false)
+        }
+        val result = batchEnd.use {
+            prorootManager.executeWithResult(
+                command = command,
+                timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
+                extraEnv = if (batch) maintenanceEnv + ("PROROOT_STARTUP_INODE_BATCH" to "1") else maintenanceEnv,
+                captureViaTempFile = true,
+                runtime = runtime,
+                returnFailureDiagnostics = true,
+                startupLifetime = startupLifetime,
+                successfulOutputLine = startupLifetime?.let {
+                    OPENCLAW_DOCTOR_COMPLETION_OUTPUT_LINE
+                },
+                successfulOutputGraceMs = startupLifetime?.let {
+                    OPENCLAW_DOCTOR_CLEANUP_GRACE_MS
+                } ?: 0,
+            )
+        }
         startupLifetime?.ensureActive()
+        addLog(
+            "[andClaw] Required OpenClaw startup Doctor finished in " +
+                "${android.os.SystemClock.elapsedRealtime() - doctorStartedAt} ms.",
+        )
         restoreStagedOpenClawIdentityParticipantsIfNeeded()
         if (result == null || result.timedOut || result.exitCode != 0) {
             val exit = result?.exitCode?.toString() ?: "unavailable"
@@ -5518,6 +5653,20 @@ class ProcessManager(
                 "[andClaw] OpenClaw Doctor completed; confirmed cleanup of its lingering " +
                     "command tree after the grace period.",
             )
+        }
+        for (line in result.output.lineSequence()) {
+            val phase = OPENCLAW_STARTUP_DOCTOR_PHASE_PATTERN.matchEntire(line.trim()) ?: continue
+            addLog("[andClaw] Doctor phase ${phase.groupValues[1]}: ${phase.groupValues[2]} ms.")
+        }
+        check(result.output.lineSequence().any { it.trim() == OPENCLAW_STARTUP_DOCTOR_PROFILE_APPLIED_LINE }) {
+            "OpenClaw required startup diagnostic profile was not applied; maintenance remains incomplete."
+        }
+        addLog(OPENCLAW_STARTUP_DOCTOR_PROFILE_APPLIED_LINE)
+        if (needsAccountRecovery) {
+            check(result.output.lineSequence().any { it.trim() == ProrootManager.DOCTOR_ACCOUNT_RECOVERY_LOADED }) {
+                "OpenClaw Doctor account repair was not loaded; maintenance remains incomplete."
+            }
+            addLog(ProrootManager.DOCTOR_ACCOUNT_RECOVERY_LOADED)
         }
         check(!hasStagedOpenClawIdentityParticipants()) {
             "OpenClaw startup maintenance did not produce the identity participant schema " +
@@ -5550,13 +5699,21 @@ class ProcessManager(
         }
     }
 
-    private fun ensureCodexAppServerDiagnosticsWrapper(): String {
+    internal fun ensureCodexAppServerDiagnosticsWrapper(): String {
         val wrapperPath = ProrootManager.OPENCLAW_CODEX_APP_SERVER_WRAPPER
         val wrapperFile = File(prorootManager.rootfsDir, wrapperPath.removePrefix("/"))
         val realCodexBin = prorootManager.codexAppServerBin
         val content = buildString {
             appendLine("#!/bin/bash")
             appendLine("set -u")
+            appendLine("export PROROOT_NO_NEW_PRIVS=1")
+            if (IsolatedCodexRuntimeAssets.enabled) {
+                appendLine("for arg in \"\$@\"; do")
+                appendLine("  if [[ \"\$arg\" == app-server ]]; then")
+                appendLine("    exec /bin/bash \"\${ANDCLAW_CODEX_VM_RUNTIME:?}/bin/client.sh\" \"\$@\"")
+                appendLine("  fi")
+                appendLine("done")
+            }
             appendLine("REAL_CODEX_BIN=${shellSingleQuote(realCodexBin)}")
             appendLine("CODEX_RUST_LOG_PATH=${ProrootManager.CODEX_RUST_LOG_PATH}")
             appendLine("mkdir -p \"\$(dirname \"\$CODEX_RUST_LOG_PATH\")\"")
@@ -5568,6 +5725,9 @@ class ProcessManager(
             appendLine("fi")
             appendLine("export RUST_LOG=\"\${RUST_LOG:-${ProrootManager.CODEX_RUST_LOG_FILTER}}\"")
             appendLine("export RUST_BACKTRACE=\"\${RUST_BACKTRACE:-1}\"")
+            appendLine("if [[ -z \"\${CODEX_CA_CERTIFICATE:-}\" && -z \"\${SSL_CERT_FILE:-}\" ]]; then")
+            appendLine("  export CODEX_CA_CERTIFICATE=/etc/ssl/certs/ca-certificates.crt")
+            appendLine("fi")
             appendLine(
                 "exec \"\$REAL_CODEX_BIN\" \"\$@\" " +
                     "2> >(while IFS= read -r line; do " +
@@ -6061,18 +6221,19 @@ class ProcessManager(
 
     /**
      * 활성화된 채널의 대기 중인 pairing 요청 목록을 조회한다.
-     * credentials/<channel>-pairing.json 파일을 직접 읽는다.
-     * CLI 실행 시 새 Node.js 프로세스가 메모리를 초과해 OOM kill이 발생하므로 파일 방식 사용.
+     * 현재 엔진의 SQLite를 읽기 전용으로 조회한다. JSON은 아직 이전하지 않은 엔진에서만 사용한다.
      */
     suspend fun listPairingRequests(channelConfig: ChannelConfig): List<PairingRequest> {
         if (!isRunning) return emptyList()
         return withContext(Dispatchers.IO) {
-            val results = mutableListOf<PairingRequest>()
+            val database = OpenClawChannelPairing.database(prorootManager.rootfsDir)
             val channels = buildList {
                 if (channelConfig.telegramEnabled && channelConfig.telegramBotToken.isNotBlank()) add("telegram")
                 if (channelConfig.discordEnabled && channelConfig.discordBotToken.isNotBlank()) add("discord")
                 if (channelConfig.whatsappEnabled) add("whatsapp")
             }
+            OpenClawChannelPairing.list(database, channels)?.let { return@withContext it }
+            val results = mutableListOf<PairingRequest>()
             for (channel in channels) {
                 try {
                     val file = File(credentialsDir, "$channel-pairing.json")
@@ -6157,7 +6318,8 @@ class ProcessManager(
                 }
 
                 // heredoc + 환경변수로 stdin 전달 (파일 생성 없이 ESM 스크립트 실행)
-                val command = "DENY_CHANNEL='${escapeSingleQuotedShell(normalizedChannel)}' " +
+                val store = if (OpenClawChannelPairing.usesDatabase(OpenClawChannelPairing.database(prorootManager.rootfsDir))) "sqlite" else "legacy"
+                val command = "DENY_STORE=$store DENY_CHANNEL='${escapeSingleQuotedShell(normalizedChannel)}' " +
                     "DENY_CODE='${escapeSingleQuotedShell(normalizedCode)}' " +
                     "node --input-type=module 2>&1 <<'__DENY_EOF__'\n${openClawPairingDenyScript}\n__DENY_EOF__"
                 val result = prorootManager.executeWithResult(
@@ -6179,7 +6341,7 @@ class ProcessManager(
                     return@withContext false
                 }
 
-                addLog("[andClaw] Pairing denied via OpenClaw store lock: $normalizedChannel $normalizedCode")
+                addLog("[andClaw] Pairing denied: $normalizedChannel")
                 true
             } catch (e: Exception) {
                 addLog("[andClaw] Pairing deny failed: ${e.message}")
@@ -6190,26 +6352,49 @@ class ProcessManager(
 
     private fun startPairingObserver() {
         if (pairingFileObserver != null) return
-        val dir = credentialsDir
-        dir.mkdirs()
+        val owner = scope ?: return
+        val config = lastChannelConfig
+        if (!config.telegramEnabled && !config.discordEnabled && !config.whatsappEnabled) return
+        val database = OpenClawChannelPairing.database(prorootManager.rootfsDir)
+        val canonical = try {
+            OpenClawChannelPairing.usesDatabase(database)
+        } catch (e: android.database.sqlite.SQLiteException) {
+            Log.w("ProcessManager", "Cannot inspect pairing database; watching for recovery", e)
+            true
+        }
+        val dir = if (canonical) database.parentFile ?: return else credentialsDir
+        if (!dir.isDirectory && !dir.mkdirs()) return
+        val updates = Channel<Unit>(Channel.CONFLATED)
+        pairingRefreshSignals = updates
+        pairingRefreshJob = owner.launch {
+            for (signal in updates) {
+                try {
+                    _pairingRequests.value = listPairingRequests(lastChannelConfig)
+                } catch (e: android.database.sqlite.SQLiteException) {
+                    Log.w("ProcessManager", "Cannot read pending channel pairing requests", e)
+                }
+                // All shared DB writes touch the WAL. Coalesce bursts into one pending read.
+                delay(1_000)
+            }
+        }
+        fun changed(path: String?) {
+            val relevant = if (canonical) {
+                path == "openclaw.sqlite" || path == "openclaw.sqlite-wal"
+            } else {
+                path?.endsWith("-pairing.json") == true
+            }
+            if (relevant) updates.trySend(Unit)
+        }
 
         val eventMask = FileObserver.MODIFY or FileObserver.CREATE or FileObserver.DELETE or FileObserver.MOVED_TO
         pairingFileObserver = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             object : FileObserver(dir, eventMask) {
-                override fun onEvent(event: Int, path: String?) {
-                    if (path != null && path.contains("pairing")) {
-                        refreshPairingRequests()
-                    }
-                }
+                override fun onEvent(event: Int, path: String?) = changed(path)
             }
         } else {
             @Suppress("DEPRECATION")
             object : FileObserver(dir.absolutePath, eventMask) {
-                override fun onEvent(event: Int, path: String?) {
-                    if (path != null && path.contains("pairing")) {
-                        refreshPairingRequests()
-                    }
-                }
+                override fun onEvent(event: Int, path: String?) = changed(path)
             }
         }.also { it.startWatching() }
 
@@ -6220,13 +6405,15 @@ class ProcessManager(
     private fun stopPairingObserver() {
         pairingFileObserver?.stopWatching()
         pairingFileObserver = null
+        pairingRefreshSignals?.close()
+        pairingRefreshSignals = null
+        pairingRefreshJob?.cancel()
+        pairingRefreshJob = null
         _pairingRequests.value = emptyList()
     }
 
     fun refreshPairingRequests() {
-        scope?.launch {
-            _pairingRequests.value = listPairingRequests(lastChannelConfig)
-        }
+        pairingRefreshSignals?.trySend(Unit)
     }
 
     private fun buildOpenClawCliEnv(): Map<String, String> {

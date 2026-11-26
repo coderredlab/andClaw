@@ -32,6 +32,7 @@
     <string name="step_configuring_rootfs">Konfiguration…</string>
     <string name="step_extracting_nodejs">Komponenten werden installiert…</string>
     <string name="step_installing_tools">Tools werden installiert…</string>
+    <string name="step_preparing_openclaw">Metadaten werden vorbereitet und die vorherige KI-Engine wird bereinigt…</string>
     <string name="step_installing_openclaw">KI-Engine wird installiert…</string>
     <string name="step_installing_chromium">Browser wird installiert…</string>
     <string name="step_applying_patches">Dateien werden vorbereitet…</string>
@@ -197,6 +198,9 @@ Fehlgeschlagen: %2$d</string>
     <string name="settings_openclaw_doctor_fix">OpenClaw-Einrichtung reparieren</string>
     <string name="settings_openclaw_doctor_fix_run">OpenClaw-Reparatur ausführen</string>
     <string name="settings_openclaw_doctor_fix_running">Wird ausgeführt…</string>
+    <string name="settings_openclaw_doctor_backup">Originaldaten werden gesichert…</string>
+    <string name="settings_openclaw_doctor_config">Konfiguration wird überprüft…</string>
+    <string name="settings_openclaw_doctor_checks">OpenClaw wird überprüft und repariert…</string>
     <string name="settings_openclaw_doctor_fix_success">Die OpenClaw-Reparatur wurde abgeschlossen</string>
     <string name="settings_openclaw_doctor_fix_failed">Die OpenClaw-Reparatur ist fehlgeschlagen</string>
 

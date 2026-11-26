@@ -31,6 +31,7 @@
     <string name="step_configuring_rootfs">Конфигурация…</string>
     <string name="step_extracting_nodejs">Установка компонентов…</string>
     <string name="step_installing_tools">Установка инструментов…</string>
+    <string name="step_preparing_openclaw">Подготовка метаданных и очистка предыдущего движка ИИ…</string>
     <string name="step_installing_openclaw">Установка AI движка…</string>
     <string name="step_installing_chromium">Установка браузера…</string>
     <string name="step_applying_patches">Подготовка файлов…</string>
@@ -191,6 +192,9 @@
     <string name="settings_openclaw_doctor_fix">Восстановить настройку OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_run">Запустить восстановление OpenClaw</string>
     <string name="settings_openclaw_doctor_fix_running">Выполняется…</string>
+    <string name="settings_openclaw_doctor_backup">Создаётся резервная копия исходных данных…</string>
+    <string name="settings_openclaw_doctor_config">Проверяется конфигурация…</string>
+    <string name="settings_openclaw_doctor_checks">Проверка и восстановление OpenClaw…</string>
     <string name="settings_openclaw_doctor_fix_success">Восстановление OpenClaw завершено</string>
     <string name="settings_openclaw_doctor_fix_failed">Не удалось восстановить OpenClaw</string>
 

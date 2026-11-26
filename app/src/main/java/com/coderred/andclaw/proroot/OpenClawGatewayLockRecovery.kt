@@ -179,18 +179,15 @@ const STATE_DIR = "/root/.openclaw";
 const CONFIG_PATH = STATE_DIR + "/openclaw.json";
 const DATABASE_PATH = STATE_DIR + "/state/openclaw.sqlite";
 const MAX_BYTES = 16 * 1024;
-const matchingFunctions = async (pattern, names) => {
+const lockFunction = async (pattern, name) => {
   let resolved;
   for (const file of fs.readdirSync(DIST_DIR).filter(file => pattern.test(file))) {
     const mod = await import(pathToFileURL(path.join(DIST_DIR, file)).href);
-    const functions = Object.fromEntries(names.map(name => [
-      name, Object.values(mod).find(value => typeof value === "function" && value.name === name),
-    ]));
-    if (names.some(name => !functions[name])) continue;
-    if (resolved && names.some(name => resolved[name] !== functions[name])) {
-      throw new Error("Conflicting OpenClaw lock implementations");
+    for (const candidate of Object.values(mod)) {
+      if (typeof candidate !== "function" || candidate.name !== name) continue;
+      if (resolved && resolved !== candidate) throw new Error("Conflicting OpenClaw lock implementations");
+      resolved = candidate;
     }
-    resolved = functions;
   }
   if (!resolved) throw new Error("OpenClaw lock module contract unavailable");
   return resolved;
@@ -199,21 +196,21 @@ if (!Number.isSafeInteger(proof.uid) || proof.uid <= 0 || process.getuid?.() !==
     !Array.isArray(proof.locks) || proof.locks.length < 1 || proof.locks.length > 4) {
   throw new Error("Gateway lock recovery proof does not match native identity");
 }
-const gateway = await matchingFunctions(/^gateway-lock-[^/]+\.mjs$/, ["resolveGatewayLockPaths"]);
-const owners = await matchingFunctions(/^gateway-state-owner-[^/]+\.mjs$/, ["resolveGatewayStateOwnerPath"]);
-const records = await matchingFunctions(/^gateway-state-owner-record-[^/]+\.mjs$/, ["parseGatewayLockPayload"]);
-const fileLock = await matchingFunctions(/^file-lock-manager-[^/]+\.mjs$/, ["createFileLockManager"]);
+const resolveGatewayLockPaths = await lockFunction(/^gateway-lock-[^/]+\.mjs$/, "resolveGatewayLockPaths");
+const resolveGatewayStateOwnerPath = await lockFunction(/^gateway-state-owner-[^/]+\.mjs$/, "resolveGatewayStateOwnerPath");
+const parseGatewayLockPayload = await lockFunction(/^gateway-(?:state-owner|lock-payload)-[^/]+\.mjs$/, "parseGatewayLockPayload");
+const createFileLockManager = await lockFunction(/^file-lock-manager-[^/]+\.mjs$/, "createFileLockManager");
 const { root: openRoot } = await import(pathToFileURL(path.join(
   DIST_DIR, "../node_modules/@openclaw/fs-safe/dist/root.js")).href);
 const lockDir = STATE_DIR + "/tmp/openclaw-" + proof.uid;
 const hash = (value, length) => createHash("sha256").update(value).digest("hex").slice(0, length);
-const paths = gateway.resolveGatewayLockPaths(process.env);
+const paths = resolveGatewayLockPaths(process.env);
 const configName = "gateway." + hash(CONFIG_PATH, 8) + ".lock";
 const ownerPath = lockDir + "/state." + hash(DATABASE_PATH, 16) + ".lock";
 if (paths.configPath !== CONFIG_PATH || paths.stateDir !== STATE_DIR ||
     paths.configLockPath !== lockDir + "/" + configName ||
     paths.stateLockPath !== lockDir + "/gateway.state.lock" ||
-    paths.ownerLockPath !== ownerPath || owners.resolveGatewayStateOwnerPath(DATABASE_PATH) !== ownerPath ||
+    paths.ownerLockPath !== ownerPath || resolveGatewayStateOwnerPath(DATABASE_PATH) !== ownerPath ||
     os.tmpdir() !== "/tmp") {
   throw new Error("Gateway lock recovery paths differ from managed native proof");
 }
@@ -283,7 +280,7 @@ function valid(payload, kind) {
     (payload.stateDir === undefined || payload.stateDir === STATE_DIR) &&
     (payload.ownerId === undefined || typeof payload.ownerId === "string" && payload.ownerId.length > 0) &&
     (kind !== "state-owner" || payload.stateDir === STATE_DIR && typeof payload.ownerId === "string") &&
-    isDeepStrictEqual(records.parseGatewayLockPayload(JSON.stringify(payload)), payload);
+    isDeepStrictEqual(parseGatewayLockPayload(JSON.stringify(payload)), payload);
 }
 function foreignOwner(pid) {
   if (!integer(pid, 2147483647) || pid === process.pid) return false;
@@ -315,7 +312,7 @@ const selfStat = fs.readFileSync("/proc/self/stat", "utf8");
 const selfFields = selfStat.slice(selfStat.lastIndexOf(")") + 2).trim().split(/\s+/);
 const selfStartTime = Number(selfFields[19]);
 if (!integer(selfStartTime)) throw new Error("Cannot identify Gateway lock recovery process");
-const manager = fileLock.createFileLockManager("andclaw.gateway-lock-recovery");
+const manager = createFileLockManager("andclaw.gateway-lock-recovery");
 const held = [];
 try {
   for (let index = 0; index < entries.length; index++) {
@@ -391,7 +388,7 @@ try {
       staleRecovery: "remove-if-unchanged",
       payload: () => ({ pid: process.pid, ownerId: randomUUID(), createdAt: new Date().toISOString(),
         configPath: CONFIG_PATH, stateDir: STATE_DIR, role: "sqlite-maintenance", startTime: selfStartTime }),
-      parsePayload: raw => records.parseGatewayLockPayload(raw),
+      parsePayload: parseGatewayLockPayload,
       shouldReclaim: candidateMatches,
       shouldRemoveStaleLock: candidate => {
         approved = candidate.raw === entry.raw && candidateMatches(candidate);

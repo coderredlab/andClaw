@@ -111,6 +111,17 @@ class SetupManager(
         _state.value = _state.value.copy(progress = target)
     }
 
+    private fun updateAssetReadProgress(
+        readBytes: Long,
+        totalBytes: Long,
+        rangeStart: Float,
+        rangeEnd: Float,
+    ) {
+        updateBytes(readBytes, totalBytes.coerceAtLeast(0L))
+        if (totalBytes <= 0L) return
+        updateProgressInRange(readBytes.toFloat() / totalBytes, rangeStart, rangeEnd)
+    }
+
     // ── 메인 설치 흐름 ──
 
     suspend fun runFullSetup(): Boolean = withContext(Dispatchers.IO) {
@@ -243,29 +254,18 @@ class SetupManager(
         tarInstaller.install(
             spec = TarInstallSpec(
                 assetName = ProrootManager.ROOTFS_ASSET,
-                cacheDir = prorootManager.cacheDir,
                 destinationDir = prorootManager.rootfsDir,
                 permissionRootDir = prorootManager.rootfsDir,
             ),
             onProgress = { entries ->
                 log("   Extracting... ($entries entries)")
                 val pct = (entries.toFloat() / 20000).coerceAtMost(1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.14f,
-                    rangeEnd = 0.22f,
-                )
+                if (_state.value.totalBytes <= 0L) {
+                    updateProgressInRange(pct, rangeStart = 0.10f, rangeEnd = 0.22f)
+                }
             },
-            onCopyProgress = { copiedBytes, totalBytes ->
-                val safeTotalBytes = totalBytes.coerceAtLeast(0L)
-                updateBytes(copiedBytes, safeTotalBytes)
-                if (totalBytes <= 0L) return@install
-                val pct = (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.10f,
-                    rangeEnd = 0.14f,
-                )
+            onReadProgress = { readBytes, totalBytes ->
+                updateAssetReadProgress(readBytes, totalBytes, 0.10f, 0.22f)
             },
         )
 
@@ -371,7 +371,6 @@ class SetupManager(
         tarInstaller.install(
             spec = TarInstallSpec(
                 assetName = ProrootManager.NODEJS_ASSET,
-                cacheDir = prorootManager.cacheDir,
                 destinationDir = usrLocal,
                 permissionRootDir = prorootManager.rootfsDir,
                 stripComponents = 1,
@@ -379,22 +378,12 @@ class SetupManager(
             onProgress = { entries ->
                 if (entries % 500 == 0) log("   Installing... ($entries entries)")
                 val pct = (entries.toFloat() / 5000).coerceAtMost(1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.33f,
-                    rangeEnd = 0.38f,
-                )
+                if (_state.value.totalBytes <= 0L) {
+                    updateProgressInRange(pct, rangeStart = 0.30f, rangeEnd = 0.38f)
+                }
             },
-            onCopyProgress = { copiedBytes, totalBytes ->
-                val safeTotalBytes = totalBytes.coerceAtLeast(0L)
-                updateBytes(copiedBytes, safeTotalBytes)
-                if (totalBytes <= 0L) return@install
-                val pct = (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.30f,
-                    rangeEnd = 0.33f,
-                )
+            onReadProgress = { readBytes, totalBytes ->
+                updateAssetReadProgress(readBytes, totalBytes, 0.30f, 0.38f)
             },
         )
 
@@ -416,29 +405,18 @@ class SetupManager(
         tarInstaller.install(
             spec = TarInstallSpec(
                 assetName = ProrootManager.SYSTEM_TOOLS_ASSET,
-                cacheDir = prorootManager.cacheDir,
                 destinationDir = prorootManager.rootfsDir,
                 permissionRootDir = prorootManager.rootfsDir,
             ),
             onProgress = { entries ->
                 if (entries % 1000 == 0) log("   Extracting... ($entries entries)")
                 val pct = (entries.toFloat() / 15000).coerceAtMost(1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.49f,
-                    rangeEnd = 0.55f,
-                )
+                if (_state.value.totalBytes <= 0L) {
+                    updateProgressInRange(pct, rangeStart = 0.44f, rangeEnd = 0.55f)
+                }
             },
-            onCopyProgress = { copiedBytes, totalBytes ->
-                val safeTotalBytes = totalBytes.coerceAtLeast(0L)
-                updateBytes(copiedBytes, safeTotalBytes)
-                if (totalBytes <= 0L) return@install
-                val pct = (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.44f,
-                    rangeEnd = 0.49f,
-                )
+            onReadProgress = { readBytes, totalBytes ->
+                updateAssetReadProgress(readBytes, totalBytes, 0.44f, 0.55f)
             },
         )
 
@@ -451,40 +429,35 @@ class SetupManager(
     // ── Step 6: OpenClaw 설치 ──
 
     private suspend fun installOpenClaw(runtime: ExecutionRuntime) = withContext(Dispatchers.IO) {
-        updateStep(SetupStep.INSTALLING_OPENCLAW, 0.57f)
+        updateStep(SetupStep.PREPARING_OPENCLAW, 0.57f)
         updateBytes(0, 0)
         log(">> Installing OpenClaw...")
         openclawVersionFile.delete()
 
         clearOpenClawInstallation(runtime)
 
-        updateStep(SetupStep.INSTALLING_OPENCLAW, 0.60f)
+        updateStep(SetupStep.INSTALLING_OPENCLAW, 0.57f)
         log("   Extracting bundle...")
 
         tarInstaller.install(
             spec = TarInstallSpec(
                 assetName = ProrootManager.OPENCLAW_ASSET,
-                cacheDir = prorootManager.cacheDir,
                 destinationDir = prorootManager.rootfsDir,
                 permissionRootDir = prorootManager.rootfsDir,
             ),
             onProgress = { entries ->
                 if (entries % 1000 == 0) log("   Extracting... ($entries entries)")
                 val pct = (entries.toFloat() / 90000).coerceAtMost(1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = OPENCLAW_INSTALL_PROGRESS_START,
-                    rangeEnd = OPENCLAW_INSTALL_PROGRESS_END,
-                )
+                if (_state.value.totalBytes <= 0L) {
+                    updateProgressInRange(
+                        pct,
+                        rangeStart = OPENCLAW_INSTALL_PROGRESS_START,
+                        rangeEnd = OPENCLAW_INSTALL_PROGRESS_END,
+                    )
+                }
             },
-            onCopyProgress = { copiedBytes, totalBytes ->
-                if (totalBytes <= 0L) return@install
-                val pct = (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.57f,
-                    rangeEnd = OPENCLAW_INSTALL_PROGRESS_START,
-                )
+            onReadProgress = { readBytes, totalBytes ->
+                updateAssetReadProgress(readBytes, totalBytes, 0.57f, OPENCLAW_INSTALL_PROGRESS_END)
             },
         )
 
@@ -522,7 +495,7 @@ class SetupManager(
     suspend fun runOpenClawManualSync(
         scopedRecovery: ProcessManager.ScopedEngineRecovery? = null,
     ) = withContext(Dispatchers.IO) {
-        updateStep(SetupStep.INSTALLING_OPENCLAW, 0.57f)
+        updateStep(SetupStep.PREPARING_OPENCLAW, 0.57f)
         updateBytes(0, 0)
         _state.value = _state.value.copy(isInProgress = true, error = null)
 
@@ -542,11 +515,12 @@ class SetupManager(
             log(">> OpenClaw manual sync (full reinstall)...")
 
             clearOpenClawInstallation(runtimeSnapshot, scopedRecovery)
+            updateStep(SetupStep.INSTALLING_OPENCLAW, 0.57f)
+            log("   Extracting bundle...")
 
             tarInstaller.install(
                 spec = TarInstallSpec(
                     assetName = ProrootManager.OPENCLAW_ASSET,
-                    cacheDir = prorootManager.cacheDir,
                     destinationDir = prorootManager.rootfsDir,
                     permissionRootDir = prorootManager.rootfsDir,
                 ),
@@ -554,15 +528,21 @@ class SetupManager(
                     scopedRecovery?.requireActive(prorootManager)
                     if (entries % 1000 == 0) log("   Extracting... ($entries entries)")
                     val pct = (entries.toFloat() / 90000).coerceAtMost(1f)
-                    updateProgressInRange(
-                        current = pct,
-                        rangeStart = OPENCLAW_MANUAL_SYNC_PROGRESS_START,
-                        rangeEnd = OPENCLAW_MANUAL_SYNC_PROGRESS_END,
-                    )
+                    if (_state.value.totalBytes <= 0L) {
+                        updateProgressInRange(
+                            pct,
+                            rangeStart = OPENCLAW_MANUAL_SYNC_PROGRESS_START,
+                            rangeEnd = OPENCLAW_MANUAL_SYNC_PROGRESS_END,
+                        )
+                    }
                 },
-                onCopyProgress = { _, _ -> scopedRecovery?.requireActive(prorootManager) },
+                onReadProgress = { readBytes, totalBytes ->
+                    scopedRecovery?.requireActive(prorootManager)
+                    updateAssetReadProgress(readBytes, totalBytes, 0.57f, OPENCLAW_MANUAL_SYNC_PROGRESS_END)
+                },
             )
             scopedRecovery?.requireActive(prorootManager)
+            updateBytes(0, 0)
 
             updateStep(SetupStep.VERIFYING, 0.95f)
             log("   Runtime prepared before OpenClaw verification")
@@ -607,7 +587,13 @@ class SetupManager(
         }
         // Reconcile legacy native metadata under inherited kernel writer
         // exclusion before any normal rm, even if engine paths are absent.
+        log("   Preparing native filesystem metadata...")
         prorootManager.migrateLegacyNativeMetadata()
+        // The stopped scoped census is implemented by the legacy layout.
+        // Export the current metadata before that census, not an old backup.
+        if (scopedRecovery != null || runtime == ExecutionRuntime.PROOT) {
+            prorootManager.reconcileNativeHardlinkMetadata(ExecutionRuntime.PROOT)
+        }
         val rootfsDir = prorootManager.rootfsDir
         var hasInstallation = false
         for (path in OPENCLAW_CLEANUP_PATHS) {
@@ -623,6 +609,7 @@ class SetupManager(
             hasInstallation = true
         }
         if (!hasInstallation) return
+        log("   Removing previous OpenClaw installation and stopped plugin captures...")
 
         // Retire stopped plugin captures before their sources, through the runtime
         // that owns emulated-hardlink metadata. Host File deletion bypasses it.
@@ -788,29 +775,18 @@ class SetupManager(
         tarInstaller.install(
             spec = TarInstallSpec(
                 assetName = ProrootManager.PLAYWRIGHT_ASSET,
-                cacheDir = prorootManager.cacheDir,
                 destinationDir = prorootManager.rootfsDir,
                 permissionRootDir = prorootManager.rootfsDir,
             ),
             onProgress = { entries ->
                 if (entries % 1000 == 0) log("   Extracting... ($entries entries)")
                 val pct = (entries.toFloat() / 5000).coerceAtMost(1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.82f,
-                    rangeEnd = 0.90f,
-                )
+                if (_state.value.totalBytes <= 0L) {
+                    updateProgressInRange(pct, rangeStart = 0.76f, rangeEnd = 0.90f)
+                }
             },
-            onCopyProgress = { copiedBytes, totalBytes ->
-                val safeTotalBytes = totalBytes.coerceAtLeast(0L)
-                updateBytes(copiedBytes, safeTotalBytes)
-                if (totalBytes <= 0L) return@install
-                val pct = (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                updateProgressInRange(
-                    current = pct,
-                    rangeStart = 0.76f,
-                    rangeEnd = 0.82f,
-                )
+            onReadProgress = { readBytes, totalBytes ->
+                updateAssetReadProgress(readBytes, totalBytes, 0.76f, 0.90f)
             },
         )
 

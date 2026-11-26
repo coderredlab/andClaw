@@ -152,9 +152,23 @@ Java_com_coderred_andclaw_proroot_NativeStartupBridge_nativeClose(JNIEnv *env, j
     return close(fd) == 0 ? 0 : -errno;
 }
 
-static int run_inherited(int admission, int pidfd, const int *threads, size_t count, char *const argv[])
+static void child_refused(int trace, const char *message, size_t length)
+{
+    if (trace >= 0) (void)write(STDERR_FILENO, message, length);
+    _exit(125);
+}
+
+/* Optional diagnostic pipe only carries launcher stderr. Nonblocking writes
+ * ensure a failed worker can't deadlock the thread that still owns admission. */
+static int run_inherited(int admission, int pidfd, const int *threads, size_t count,
+                         char *const argv[], char *diagnostic, size_t capacity)
 {
     char *environment[] = { "PATH=/system/bin:/system/xbin:/usr/bin:/bin", NULL };
+    int trace[2] = { -1, -1 };
+    if (diagnostic && pipe2(trace, O_CLOEXEC | O_NONBLOCK) == 0) {
+        trace[0] = capability_fd(trace[0]);
+        trace[1] = capability_fd(trace[1]);
+    }
     /* No pthread/ART atfork handlers or JNI work in the child. */
 #ifdef SYS_fork
     pid_t child = (pid_t)syscall(SYS_fork);
@@ -162,27 +176,51 @@ static int run_inherited(int admission, int pidfd, const int *threads, size_t co
     pid_t child = (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
 #endif
     if (child == 0) {
+        if (trace[1] >= 0 && dup2(trace[1], STDERR_FILENO) < 0) _exit(125);
+        static const char inherited_fd[] = "andclaw-worker bridge-inherited-fd 0\n";
+        static const char exec_failed[] = "andclaw-worker bridge-exec 0\n";
         if ((pidfd >= 0 && fcntl(pidfd, F_SETFD, 0) != 0) ||
-            fcntl(admission, F_SETFD, 0) != 0) _exit(125);
+            fcntl(admission, F_SETFD, 0) != 0)
+            child_refused(trace[1], inherited_fd, sizeof(inherited_fd) - 1);
         for (size_t i = 0; i < count; ++i)
-            if (fcntl(threads[i], F_SETFD, 0) != 0) _exit(125);
+            if (fcntl(threads[i], F_SETFD, 0) != 0)
+                child_refused(trace[1], inherited_fd, sizeof(inherited_fd) - 1);
         execve(argv[0], argv, environment);
-        _exit(125);
+        child_refused(trace[1], exec_failed, sizeof(exec_failed) - 1);
     }
-    if (child < 0) return 125;
-    int status;
-    pid_t waited;
-    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-    return waited == child && WIFEXITED(status) ? WEXITSTATUS(status) : 125;
+    int status, error = errno;
+    pid_t waited = -1;
+    if (trace[1] >= 0) close(trace[1]);
+    if (child > 0) {
+        do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+        error = errno;
+    }
+    int result = waited > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 125;
+    if (diagnostic && result != 0) {
+        if (child < 0 || waited < 0) {
+            snprintf(diagnostic, capacity, "andclaw-worker %s %d\n",
+                     child < 0 ? "bridge-fork" : "bridge-wait", error);
+        } else if (WIFSIGNALED(status)) {
+            snprintf(diagnostic, capacity, "andclaw-worker bridge-signal %d\n", WTERMSIG(status));
+        } else if (trace[0] >= 0) {
+            ssize_t bytes;
+            do { bytes = read(trace[0], diagnostic, capacity - 1); } while (bytes < 0 && errno == EINTR);
+            if (bytes > 0) diagnostic[bytes] = '\0';
+        }
+    }
+    if (trace[0] >= 0) close(trace[0]);
+    return result;
 }
 
 JNIEXPORT jint JNICALL
 Java_com_coderred_andclaw_proroot_NativeStartupBridge_nativeRunWorker(
-    JNIEnv *env, jobject instance, jint admission, jbyteArray launcher_bytes, jint action, jobjectArray arguments)
+    JNIEnv *env, jobject instance, jint admission, jbyteArray launcher_bytes, jint action,
+    jobjectArray arguments, jbyteArray diagnostic)
 {
     (void)instance;
-    const int expected = action == 0 || action == 2 ? 5 :
-        action == 1 || action == 5 ? 4 : action == 3 ? 1 : action == 4 ? 0 : -1;
+    const int expected = action == 0 || action == 2 || action == 6 ? 5 :
+        action == 1 || action == 5 ? 4 : action == 3 || action == 7 ? 1 :
+        action == 4 ? 0 : action == 8 ? 2 : -1;
     if (expected < 0 || arguments == NULL || (*env)->GetArrayLength(env, arguments) != expected) return 125;
     char launcher[PATH_MAX];
     char values[5][PATH_MAX];
@@ -196,12 +234,19 @@ Java_com_coderred_andclaw_proroot_NativeStartupBridge_nativeRunWorker(
         (*env)->DeleteLocalRef(env, value);
         if (!copied) return 125;
     }
-    if (action == 2 || action == 3 || action == 4) {
+    char detail[256] = { 0 };
+    char *trace = diagnostic && (*env)->GetArrayLength(env, diagnostic) >= (jsize)sizeof(detail)
+        ? detail : NULL;
+    if (action == 2 || action == 3 || action == 4 || action == 7) {
         char *argv[8] = { launcher, action == 2 ? "--startup-lease-proof" :
-            action == 3 ? "--native-v2-present" : "--startup-uid-capabilities", NULL };
+            action == 3 ? "--native-v2-present" :
+            action == 4 ? "--startup-uid-capabilities" : "--native-inode-mode", NULL };
         for (int i = 0; i < expected; ++i) argv[i + 2] = values[i];
         argv[expected + 2] = NULL;
-        return run_inherited(admission, -1, NULL, 0, argv);
+        int result = run_inherited(admission, -1, NULL, 0, argv, trace, sizeof(detail));
+        if (trace && result != 0)
+            (*env)->SetByteArrayRegion(env, diagnostic, 0, sizeof(detail), (const jbyte *)detail);
+        return result;
     }
     const pid_t owner = getpid();
     int thread_fds[MAX_PROOF_TASKS];
@@ -211,13 +256,17 @@ Java_com_coderred_andclaw_proroot_NativeStartupBridge_nativeRunWorker(
     int pidfd = -1;
     timer_t resume_timer;
     int timer_created = 0;
+    const char *phase = "bridge-tasks";
     if (open_thread_stats(thread_fds, &thread_count, thread_list, sizeof(thread_list)) != 0) goto finished;
+    phase = "bridge-pidfd";
     pidfd = capability_fd((int)syscall(434 /* pidfd_open */, owner, 0));
     if (pidfd < 0) goto finished;
     struct sigevent event = { .sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGCONT };
+    phase = "bridge-resume-timer";
     if (timer_create(CLOCK_MONOTONIC, &event, &resume_timer) != 0) goto finished;
     timer_created = 1;
     struct timespec deadline;
+    phase = "bridge-clock";
     if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) goto finished;
     deadline.tv_nsec += 500000000L;
     if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
@@ -229,8 +278,9 @@ Java_com_coderred_andclaw_proroot_NativeStartupBridge_nativeRunWorker(
     snprintf(numbers[3], sizeof(numbers[3]), "%" PRIu64, deadline_ns);
     char *argv[13];
     argv[0] = launcher;
-    argv[1] = action == 0 ? "--startup-uid-proof" :
-        action == 1 ? "--migrate-native-v2" : "--gateway-uid-proof";
+    argv[1] = action == 0 ? "--startup-uid-proof" : action == 1 ? "--migrate-native-v2" :
+        action == 5 ? "--gateway-uid-proof" : action == 6 ? "--reconcile-native-inode-v4" :
+        "--native-inode-batch";
     argv[2] = numbers[0];
     argv[3] = numbers[1];
     argv[4] = thread_list;
@@ -246,11 +296,16 @@ Java_com_coderred_andclaw_proroot_NativeStartupBridge_nativeRunWorker(
         .it_interval = { .tv_sec = 0, .tv_nsec = 500000000L },
         .it_value = deadline,
     };
+    phase = "bridge-resume-timer";
     if (timer_settime(resume_timer, TIMER_ABSTIME, &expiry, NULL) != 0) goto finished;
-    result = run_inherited(admission, pidfd, thread_fds, thread_count, argv);
+    result = run_inherited(admission, pidfd, thread_fds, thread_count, argv, trace, sizeof(detail));
+    phase = NULL;
 finished:
+    if (trace && phase) snprintf(detail, sizeof(detail), "andclaw-worker %s %d\n", phase, errno);
     if (timer_created) timer_delete(resume_timer);
     if (pidfd >= 0) close(pidfd);
     for (size_t i = 0; i < thread_count; ++i) close(thread_fds[i]);
+    if (trace && result != 0)
+        (*env)->SetByteArrayRegion(env, diagnostic, 0, sizeof(detail), (const jbyte *)detail);
     return result;
 }

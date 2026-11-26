@@ -10,7 +10,9 @@ internal class StartupCommandTerminationException(
 ) : IllegalStateException(message)
 
 /** One startup generation, including its synchronous writes and supervised children. */
-class StartupCommandLifetime internal constructor() {
+class StartupCommandLifetime internal constructor(
+    internal val onOutputLine: ((String) -> Unit)? = null,
+) {
     private val lock = Object()
     private var cancelled = false
     private var terminationUnconfirmed = false

@@ -36,6 +36,7 @@
     <string name="step_configuring_rootfs">Configuring…</string>
     <string name="step_extracting_nodejs">Installing components…</string>
     <string name="step_installing_tools">Installing tools…</string>
+    <string name="step_preparing_openclaw">Preparing metadata and cleaning up the previous AI engine…</string>
     <string name="step_installing_openclaw">Installing AI engine…</string>
     <string name="step_installing_chromium">Installing browser…</string>
     <string name="step_applying_patches">Preparing files…</string>
@@ -222,6 +223,9 @@ Failed: %2$d</string>
     <string name="settings_openclaw_doctor_fix">Repair OpenClaw setup</string>
     <string name="settings_openclaw_doctor_fix_run">Run OpenClaw repair</string>
     <string name="settings_openclaw_doctor_fix_running">Running…</string>
+    <string name="settings_openclaw_doctor_backup">Backing up original data…</string>
+    <string name="settings_openclaw_doctor_config">Checking configuration…</string>
+    <string name="settings_openclaw_doctor_checks">Checking and repairing OpenClaw…</string>
     <string name="settings_openclaw_doctor_fix_success">OpenClaw repair completed</string>
     <string name="settings_openclaw_doctor_fix_failed">OpenClaw repair failed</string>
     <string name="settings_openclaw_update_action">Update OpenClaw</string>

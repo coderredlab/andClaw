@@ -1,3 +1,7 @@
+import com.android.build.api.variant.BuildConfigField
+import com.android.build.api.dsl.VariantDimension
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.Properties
 import org.gradle.api.tasks.testing.Test
 
@@ -5,6 +9,23 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val productionAppId = "com.coderred.andclaw"
+val isolatedCodexExperiment = providers.gradleProperty("andclaw.isolatedCodex")
+    .map { it.toBooleanStrict() }.orElse(false).get()
+val isolatedCodexAssets = layout.projectDirectory.dir("src/devDebug/assets")
+val prepareIsolatedCodex = "../proroot/isolated-codex/build-runtime.sh " +
+    "install_time_assets/src/main/assets/openclaw-arm64.tar.gz.bin app/src/devDebug/assets"
+
+fun VariantDimension.oauthCallbacks(scheme: String = "andclaw", appId: String = productionAppId) {
+    manifestPlaceholders["oauthCallbackScheme"] = scheme
+    buildConfigField("String", "OAUTH_CALLBACK_SCHEME", "\"$scheme\"")
+    buildConfigField("String", "OAUTH_APP_RETURN_URI", "\"$scheme://auth/codex-callback\"")
+    buildConfigField(
+        "String", "OPENROUTER_CALLBACK_URL",
+        "\"https://andclaw.coderred.com/callback?scheme=$scheme&package=$appId\"",
+    )
 }
 
 val keystorePropertiesFile = rootProject.file("keystore.properties")
@@ -35,11 +56,12 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.coderred.andclaw"
+        applicationId = productionAppId
         minSdk = 26
         targetSdk = 36
-        versionCode = 373
-        versionName = "2.3.66"
+        versionCode = 384
+        versionName = "2.3.77"
+        buildConfigField("boolean", "ISOLATED_CODEX_RUNTIME", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -59,14 +81,7 @@ android {
     productFlavors {
         create("prod") {
             dimension = "env"
-            buildConfigField("String", "OAUTH_CALLBACK_SCHEME", "\"andclaw\"")
-            buildConfigField(
-                "String",
-                "OPENROUTER_CALLBACK_URL",
-                "\"https://andclaw.coderred.com/callback?scheme=andclaw&package=com.coderred.andclaw\"",
-            )
-            buildConfigField("String", "OAUTH_APP_RETURN_URI", "\"andclaw://auth/codex-callback\"")
-            manifestPlaceholders["oauthCallbackScheme"] = "andclaw"
+            oauthCallbacks()
         }
         create("dev") {
             dimension = "env"
@@ -74,18 +89,14 @@ android {
             versionCode = 129
             versionNameSuffix = "-dev"
             resValue("string", "app_name", "andClaw Dev")
-            buildConfigField("String", "OAUTH_CALLBACK_SCHEME", "\"andclaw-dev\"")
-            buildConfigField(
-                "String",
-                "OPENROUTER_CALLBACK_URL",
-                "\"https://andclaw.coderred.com/callback?scheme=andclaw-dev&package=com.coderred.andclaw.dev\"",
-            )
-            buildConfigField("String", "OAUTH_APP_RETURN_URI", "\"andclaw-dev://auth/codex-callback\"")
-            manifestPlaceholders["oauthCallbackScheme"] = "andclaw-dev"
+            oauthCallbacks("andclaw-dev", "$productionAppId.dev")
         }
     }
 
     buildTypes {
+        debug {
+            oauthCallbacks()
+        }
         release {
             isDebuggable = false
             isMinifyEnabled = true
@@ -125,7 +136,8 @@ android {
     androidResources {
         noCompress += listOf("tar.gz", "bin")
         // AAPT 기본 무시 패턴 재정의 (_* 파일이 무시되지 않도록)
-        ignoreAssetsPattern = "!.svn:!.git:!*.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~"
+        ignoreAssetsPattern = "!.svn:!.git:!*.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~" +
+            if (isolatedCodexExperiment) "" else ":!isolated-codex-runtime.tar.gz.bin:!isolated-codex-runtime.sha256"
     }
 
     // proroot 바이너리를 nativeLibraryDir에 추출하기 위해 필수
@@ -137,6 +149,34 @@ android {
 
     // Play Asset Delivery - 대용량 assets를 asset pack으로 분리
     assetPacks += listOf(":install_time_assets")
+}
+
+androidComponents {
+    onVariants(selector().withName("devDebug")) { variant ->
+        variant.applicationId.set(productionAppId)
+        if (isolatedCodexExperiment) {
+            checkNotNull(variant.buildConfigFields).put("ISOLATED_CODEX_RUNTIME", BuildConfigField("boolean", "true", null))
+        }
+        variant.outputs.forEach { it.versionName.set("dev") }
+    }
+}
+
+// The native dev APK does not need the optional VM experiment or its generated assets.
+val requireDevDebugIsolatedCodexAssets = tasks.register("requireDevDebugIsolatedCodexAssets") {
+    doLast {
+        val directory = isolatedCodexAssets.asFile
+        val archive = directory.resolve("isolated-codex-runtime.tar.gz.bin")
+        val digest = directory.resolve("isolated-codex-runtime.sha256")
+        val expected = setOf(archive.name, digest.name)
+        check(Files.isDirectory(directory.toPath(), NOFOLLOW_LINKS) && expected.all {
+            Files.isRegularFile(directory.resolve(it).toPath(), NOFOLLOW_LINKS)
+        } && archive.length() > 0 && digest.length() == 65L && digest.readText().matches(Regex("[0-9a-f]{64}\n"))) {
+            "Missing or invalid devDebug isolated Codex assets. Run from the andClaw checkout:\n$prepareIsolatedCodex"
+        }
+    }
+}
+if (isolatedCodexExperiment) tasks.matching { it.name == "packageDevDebug" || it.name == "packageDevDebugBundle" }.configureEach {
+    dependsOn(requireDevDebugIsolatedCodexAssets)
 }
 
 dependencies {
@@ -202,6 +242,12 @@ dependencies {
     testImplementation("org.robolectric:robolectric:4.16.1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
+}
+
+// Android 16's Robolectric SDK embeds an older Commons Compress ABI. All sandboxes
+// must delegate to the app dependency, including the suites sharing the host JNI library.
+tasks.withType<Test>().configureEach {
+    systemProperty("org.robolectric.packagesToNotAcquire", "org.apache.commons.compress.")
 }
 
 tasks.register<Test>("testDebugUnitTest") {

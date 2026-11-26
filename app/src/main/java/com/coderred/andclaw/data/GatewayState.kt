@@ -49,11 +49,15 @@ enum class SetupStep(@StringRes val displayNameRes: Int) {
     CONFIGURING_ROOTFS(R.string.step_configuring_rootfs),
     EXTRACTING_NODEJS(R.string.step_extracting_nodejs),
     INSTALLING_TOOLS(R.string.step_installing_tools),
+    PREPARING_OPENCLAW(R.string.step_preparing_openclaw),
     INSTALLING_OPENCLAW(R.string.step_installing_openclaw),
     INSTALLING_CHROMIUM(R.string.step_installing_chromium),
     APPLYING_PATCHES(R.string.step_applying_patches),
     VERIFYING(R.string.step_verifying),
     ONBOARDING(R.string.step_onboarding),
     COMPLETE(R.string.step_complete),
-    FAILED(R.string.step_failed),
+    FAILED(R.string.step_failed);
+
+    val isProgressIndeterminate: Boolean
+        get() = this == PREPARING_OPENCLAW
 }

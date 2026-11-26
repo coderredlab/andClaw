@@ -21,6 +21,7 @@ import com.coderred.andclaw.data.BugReportBundleBuilder
 import com.coderred.andclaw.data.BugReportZipArtifact
 import com.coderred.andclaw.data.BugReportZipWriter
 import com.coderred.andclaw.data.GatewayStatus
+import com.coderred.andclaw.data.GATEWAY_STARTUP_PHASE_TIMEOUT_MS
 import com.coderred.andclaw.data.OpenRouterModel
 import com.coderred.andclaw.data.OpenAiConnectionMode
 import com.coderred.andclaw.data.PreferencesManager
@@ -56,6 +57,7 @@ import com.coderred.andclaw.proroot.ProcessManager
 import com.coderred.andclaw.proroot.ProrootManager
 import com.coderred.andclaw.proroot.WhatsAppLoginCoordinator
 import com.coderred.andclaw.proroot.OpenClawCleanupException
+import com.coderred.andclaw.proroot.StartupCommandLifetime
 import com.coderred.andclaw.proroot.StartupCommandTerminationException
 import com.coderred.andclaw.receiver.GatewayWatchdogReceiver
 import com.coderred.andclaw.service.GatewayService
@@ -272,7 +274,7 @@ class SettingsViewModel(
             const authPath = agentDir + '/auth-profiles.json';
             const probeHome = '/tmp/andclaw-codex-probe-home-' + process.pid;
             const cookieDiagPath = probeHome + '/chatgpt-cf-cookie-diagnostics.jsonl';
-            const bin = process.env.OPENCLAW_CODEX_APP_SERVER_BIN || '/root/.openclaw/andclaw-bundled-plugins/npm/node_modules/@openclaw/codex/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex';
+            const bin = process.env.OPENCLAW_CODEX_APP_SERVER_BIN;
             const uaSourceEnvKeys = [
               'TERM_PROGRAM',
               'TERM_PROGRAM_VERSION',
@@ -803,6 +805,8 @@ class SettingsViewModel(
     val gitHubCopilotAuthRestartHintNonce: StateFlow<Long> = _gitHubCopilotAuthRestartHintNonce.asStateFlow()
     private val _isDoctorFixRunning = MutableStateFlow(false)
     val isDoctorFixRunning: StateFlow<Boolean> = _isDoctorFixRunning.asStateFlow()
+    private val _doctorFixProgress = MutableStateFlow(R.string.settings_openclaw_doctor_fix_running)
+    internal val doctorFixProgress: StateFlow<Int> = _doctorFixProgress.asStateFlow()
     private val _doctorFixResult = MutableStateFlow<DoctorFixResult?>(null)
     val doctorFixResult: StateFlow<DoctorFixResult?> = _doctorFixResult.asStateFlow()
     private val _isRecoveryInstallRunning = MutableStateFlow(false)
@@ -847,6 +851,7 @@ class SettingsViewModel(
     private var wsClient: GatewayWsClient? = null
     private var whatsappQrJob: Job? = null
     private var whatsappLinkRefreshJob: Job? = null
+    private val whatsAppLinkProbeMutex = Mutex()
     private var whatsappLoginGuardKeepAliveJob: Job? = null
     private val whatsappLoginGuardLock = Any()
     private var isWhatsAppLoginCoordinatorOwner: Boolean = false
@@ -1717,6 +1722,7 @@ class SettingsViewModel(
 
     fun runOpenClawDoctorFix() {
         if (_isDoctorFixRunning.value || _isRecoveryInstallRunning.value || _isOpenClawUpdateRunning.value) return
+        _doctorFixProgress.value = R.string.settings_openclaw_doctor_fix_running
         _isDoctorFixRunning.value = true
         _doctorFixResult.value = null
         viewModelScope.launch(ioDispatcher) {
@@ -1724,7 +1730,21 @@ class SettingsViewModel(
             val initialStatus = processManager.gatewayState.value.status
             val restoreGateway = initialStatus == GatewayStatus.RUNNING || initialStatus == GatewayStatus.STARTING
             var stoppedForRepair = false
+            val commands = StartupCommandLifetime { line ->
+                // Only recognize fixed engine milestones; never display arbitrary live output.
+                val progress = when (line) {
+                    "Doctor: Preserve original state" -> R.string.settings_openclaw_doctor_backup
+                    "Doctor: config flow" -> R.string.settings_openclaw_doctor_config
+                    "Doctor: contributions" -> R.string.settings_openclaw_doctor_checks
+                    else -> null
+                }
+                if (progress != null) _doctorFixProgress.value = progress
+            }.apply {
+                bindJob(checkNotNull(currentCoroutineContext()[Job]))
+            }
+            var mayRestoreGateway = true
             try {
+                commands.beginWork()
                 if (initialStatus != GatewayStatus.STOPPED) {
                     gatewayStopRequester(context, "settings:doctor_stop")
                     val stopped = withTimeoutOrNull(60_000L) {
@@ -1735,6 +1755,9 @@ class SettingsViewModel(
                     }
                     stoppedForRepair = true
                 }
+                // Drain a status call already in flight. New calls see the repair flag
+                // under this same mutex and cannot launch a guest CLI during Doctor.
+                whatsAppLinkProbeMutex.withLock {}
                 val launchConfig = prefs.getGatewayLaunchConfigSnapshot()
                 val provider = launchConfig.apiProvider
                 val apiKey = launchConfig.apiKey
@@ -1747,6 +1770,7 @@ class SettingsViewModel(
 
                     put("OPENCLAW_NO_RESPAWN", "1")
                     put("OPENCLAW_SERVICE_REPAIR_POLICY", "external")
+                    put("NODE_COMPILE_CACHE", ProrootManager.openClawMaintenanceCompileCache(prorootManager.rootfsDir))
                     put("OPENROUTER_API_KEY", "__andclaw_env_placeholder__")
                     put("OPENAI_API_KEY", "__andclaw_env_placeholder__")
                     put("OPENAI_COMPAT_API_KEY", "__andclaw_env_placeholder__")
@@ -1783,14 +1807,27 @@ class SettingsViewModel(
                     }
                 }
 
-                setupManager.clearNodeCompileCache()
-                val command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
-                    "openclaw doctor --fix 2>&1"
+                commands.ensureActive()
+                val accountRecovery = prorootManager.prepareDoctorAccountRecovery()
+                val recoveryOption = accountRecovery?.let { " --require $it" }.orEmpty()
+                val command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js$recoveryOption' && " +
+                    "openclaw doctor --fix --non-interactive 2>&1"
                 val result = prorootManager.executeWithResult(
                     command = command,
-                    timeoutMs = 300_000,
+                    timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
                     extraEnv = doctorEnv,
+                    captureViaTempFile = true,
+                    returnFailureDiagnostics = true,
+                    startupLifetime = commands,
+                    successfulOutputLine = "Doctor complete.",
+                    successfulOutputGraceMs = 10_000L,
                 )
+                commands.ensureActive()
+                if (accountRecovery != null && result != null && !result.timedOut && result.exitCode == 0) {
+                    check(result.output.lineSequence().any { it.trim() == ProrootManager.DOCTOR_ACCOUNT_RECOVERY_LOADED }) {
+                        "OpenClaw Doctor account repair was not loaded.\n\n${result.output}"
+                    }
+                }
                 _doctorFixResult.value = when {
                     result == null -> DoctorFixResult(
                         success = false,
@@ -1798,7 +1835,7 @@ class SettingsViewModel(
                     )
                     result.timedOut -> DoctorFixResult(
                         success = false,
-                        output = "Command timed out after 300 seconds.\n\n${result.output}",
+                        output = "Command timed out after ${GATEWAY_STARTUP_PHASE_TIMEOUT_MS / 1_000} seconds.\n\n${result.output}",
                     )
                     else -> DoctorFixResult(
                         success = result.exitCode == 0,
@@ -1806,21 +1843,28 @@ class SettingsViewModel(
                     )
                 }
             } catch (cancellation: CancellationException) {
+                mayRestoreGateway = false
                 throw cancellation
             } catch (error: Exception) {
+                if (error is StartupCommandTerminationException) mayRestoreGateway = false
                 _doctorFixResult.value = DoctorFixResult(
                     success = false,
                     output = error.message ?: context.getString(R.string.settings_openclaw_doctor_fix_failed),
                 )
             } finally {
+                commands.finishWork()
                 try {
-                    if (restoreGateway && stoppedForRepair) {
+                    if (
+                        restoreGateway && stoppedForRepair && mayRestoreGateway &&
+                        currentCoroutineContext().isActive && commands.awaitQuiescent(2_000L)
+                    ) {
                         gatewayStartRequester(context, "settings:doctor_restore")
                     }
                 } catch (error: Exception) {
+                    val detail = error.message ?: context.getString(R.string.settings_openclaw_doctor_fix_failed)
                     _doctorFixResult.value = DoctorFixResult(
                         success = false,
-                        output = error.message ?: context.getString(R.string.settings_openclaw_doctor_fix_failed),
+                        output = _doctorFixResult.value?.output?.let { "$it\n\n$detail" } ?: detail,
                     )
                 } finally {
                     _isDoctorFixRunning.value = false
@@ -3355,10 +3399,7 @@ class SettingsViewModel(
 
     private fun runCodexNativeAppServerProbe(): String {
         val osReleaseRepair = runCatching { prorootManager.repairRootfsOsReleaseFiles() }.getOrNull()
-        val codexBin = runCatching { prorootManager.codexAppServerBin }
-            .getOrNull()
-            .orEmpty()
-            .ifBlank { ProrootManager.OPENCLAW_CODEX_APP_SERVER_BIN_FALLBACK }
+        val codexBin = processManager.ensureCodexAppServerDiagnosticsWrapper()
         val codexPathDir = runCatching { prorootManager.codexAppServerPathDir }
             .getOrNull()
             .orEmpty()
@@ -4285,15 +4326,21 @@ class SettingsViewModel(
         val linkedByCreds = runCatching { hasWhatsAppCredsFile() }.getOrDefault(false)
         _isWhatsAppLinked.value = linkedByCreds
 
-        // 게이트웨이 snapshot으로 정확한 상태를 덮어쓴다 (CLI 호출이라 느림)
-        val snapshot = runCatching {
+        val snapshot = whatsAppLinkProbeMutex.withLock {
+            if (_isDoctorFixRunning.value || processManager.gatewayState.value.status != GatewayStatus.RUNNING) {
+                return@withLock null
+            }
             val client = GatewayWsClient(prorootManager, processManager.gatewayUsesTls)
             try {
                 client.getWhatsAppChannelSnapshot(probe = false)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                null
             } finally {
                 client.close()
             }
-        }.getOrNull()
+        }
         val linkedSnapshot = when {
             snapshot?.connected == true -> true
             snapshot?.linked != null -> snapshot.linked == true
