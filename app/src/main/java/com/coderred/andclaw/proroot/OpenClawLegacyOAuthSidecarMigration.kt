@@ -703,7 +703,8 @@ try {
     ["withDoctorSqliteMaintenanceLock", "DoctorSqliteMaintenanceLockUnavailableError"]);
   const migrationBackup = await loadExports("doctor-migration-backup-", ["backupDoctorMigrationDatabases", "backupDoctorSqliteDatabases"]);
   const { needsOpenClawStateDatabaseSchemaRepair } = await loadExports(
-    ["openclaw-state-db-existing-schema-", "openclaw-state-db-transaction-"], ["needsOpenClawStateDatabaseSchemaRepair"]);
+    ["openclaw-state-db-fast-path-", "openclaw-state-db-existing-schema-", "openclaw-state-db-transaction-"],
+    ["needsOpenClawStateDatabaseSchemaRepair"]);
   const { assertOpenClawStateDatabaseOwner } = await loadExports(
     "openclaw-state-db-maintenance-", ["assertOpenClawStateDatabaseOwner"]);
   const stateVersion = await loadExports("openclaw-state-db-schema-version-", ["assertSupportedStateSchemaVersion"]);

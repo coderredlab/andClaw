@@ -1758,54 +1758,9 @@ class SettingsViewModel(
                 // Drain a status call already in flight. New calls see the repair flag
                 // under this same mutex and cannot launch a guest CLI during Doctor.
                 whatsAppLinkProbeMutex.withLock {}
-                val launchConfig = prefs.getGatewayLaunchConfigSnapshot()
-                val provider = launchConfig.apiProvider
-                val apiKey = launchConfig.apiKey
-                val braveApiKey = prefs.braveSearchApiKey.first()
-                val memorySearchApiKey = prefs.memorySearchApiKey.first()
-                val channelConfig = prefs.channelConfig.first()
-
-                val doctorEnv = buildMap {
-                    fun resolved(value: String): String = value.ifBlank { "__andclaw_env_placeholder__" }
-
-                    put("OPENCLAW_NO_RESPAWN", "1")
-                    put("OPENCLAW_SERVICE_REPAIR_POLICY", "external")
-                    put("NODE_COMPILE_CACHE", ProrootManager.openClawMaintenanceCompileCache(prorootManager.rootfsDir))
-                    put("OPENROUTER_API_KEY", "__andclaw_env_placeholder__")
-                    put("OPENAI_API_KEY", "__andclaw_env_placeholder__")
-                    put("OPENAI_COMPAT_API_KEY", "__andclaw_env_placeholder__")
-                    put("ANTHROPIC_API_KEY", "__andclaw_env_placeholder__")
-                    put("GOOGLE_API_KEY", "__andclaw_env_placeholder__")
-                    put("GEMINI_API_KEY", "__andclaw_env_placeholder__")
-                    put("BRAVE_API_KEY", resolved(braveApiKey))
-                    put("BRAVE_SEARCH_API_KEY", resolved(braveApiKey))
-                    put("MEMORY_SEARCH_API_KEY", resolved(memorySearchApiKey))
-                    put("TELEGRAM_BOT_TOKEN", resolved(channelConfig.telegramBotToken))
-                    put("DISCORD_BOT_TOKEN", resolved(channelConfig.discordBotToken))
-
-                    if (apiKey.isNotBlank()) {
-                        when (provider) {
-                            "anthropic" -> put("ANTHROPIC_API_KEY", apiKey)
-                            "openai" -> put("OPENAI_API_KEY", apiKey)
-                            "zai" -> {
-                                put("ZAI_API_KEY", apiKey)
-                                put("Z_AI_API_KEY", apiKey)
-                            }
-                            "kimi-coding" -> {
-                                put("KIMI_API_KEY", apiKey)
-                                put("KIMICODE_API_KEY", apiKey)
-                            }
-                            "minimax" -> put("MINIMAX_API_KEY", apiKey)
-                            "openai-compatible" -> put("OPENAI_COMPAT_API_KEY", apiKey)
-                            "ollama", "ollama-cloud" -> put("OLLAMA_API_KEY", apiKey)
-                            "openrouter" -> put("OPENROUTER_API_KEY", apiKey)
-                            "google" -> {
-                                put("GOOGLE_API_KEY", apiKey)
-                                put("GEMINI_API_KEY", apiKey)
-                            }
-                        }
-                    }
-                }
+                val doctorEnv = ProcessManager.manualDoctorEnvironment(
+                    prorootManager.rootfsDir, prefs.getGatewayLaunchConfigSnapshot(),
+                )
 
                 commands.ensureActive()
                 val accountRecovery = prorootManager.prepareDoctorAccountRecovery()

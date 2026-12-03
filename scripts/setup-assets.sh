@@ -658,9 +658,10 @@ NODE
 
     # 앱 크기 최적화: node_modules에서 불필요한 파일 제거
     echo "   호스트에서 node_modules pruning 중..."
-    PRUNE_DIR=/tmp/openclaw-prune-$$
-    mkdir -p "$PRUNE_DIR" && cd "$PRUNE_DIR"
-    tar xf /tmp/openclaw-arm64.tar
+    PRUNE_DIR="$(mktemp -d)"
+    cd "$PRUNE_DIR"
+    # Preserve publisher modes; only implicit archive parents use the normal package umask.
+    (umask 022; tar --no-same-owner --same-permissions -xf /tmp/openclaw-arm64.tar)
     BEFORE=$(find . -type f | wc -l)
     find . -path '*/node_modules/*' -name '*.d.ts' -delete 2>/dev/null || true
     find . -path '*/node_modules/*' -name '*.d.mts' -delete 2>/dev/null || true

@@ -8,6 +8,7 @@ import android.system.OsConstants
 import android.util.Log
 import com.coderred.andclaw.data.ChannelConfig
 import com.coderred.andclaw.data.GATEWAY_STARTUP_PHASE_TIMEOUT_MS
+import com.coderred.andclaw.data.GatewayLaunchConfigSnapshot
 import com.coderred.andclaw.data.OpenAiConnectionMode
 import com.coderred.andclaw.data.GatewayState
 import com.coderred.andclaw.data.GatewayStatus
@@ -1533,6 +1534,30 @@ class ProcessManager(
             val normalized = normalizeMemorySearchProvider(provider)
             return normalized in REMOTE_MEMORY_SEARCH_PROVIDERS
         }
+
+        internal fun manualDoctorEnvironment(rootfsDir: File, launch: GatewayLaunchConfigSnapshot): Map<String, String> =
+            buildMap {
+                put("OPENCLAW_NO_RESPAWN", "1")
+                put("OPENCLAW_SERVICE_REPAIR_POLICY", "external")
+                put("NODE_COMPILE_CACHE", ProrootManager.openClawMaintenanceCompileCache(rootfsDir))
+                putAll(providerAuthEnv(launch.apiProvider, launch.apiKey, launch.openAiConnectionMode))
+                if (launch.braveSearchApiKey.isNotBlank()) {
+                    put("BRAVE_API_KEY", launch.braveSearchApiKey)
+                    put("BRAVE_SEARCH_API_KEY", launch.braveSearchApiKey)
+                }
+                if (launch.memorySearchEnabled && supportsMemorySearchRemoteApiKey(launch.memorySearchProvider) &&
+                    launch.memorySearchApiKey.isNotBlank()
+                ) {
+                    put("MEMORY_SEARCH_API_KEY", launch.memorySearchApiKey)
+                }
+                val channels = launch.channelConfig
+                if (channels.telegramEnabled && channels.telegramBotToken.isNotBlank()) {
+                    put("TELEGRAM_BOT_TOKEN", channels.telegramBotToken)
+                }
+                if (channels.discordEnabled && channels.discordBotToken.isNotBlank()) {
+                    put("DISCORD_BOT_TOKEN", channels.discordBotToken)
+                }
+            }
     }
 
     private val openClawPairingDenyScript: String by lazy { buildOpenClawPairingDenyScript() }
