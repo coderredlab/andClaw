@@ -52,15 +52,16 @@ class GatewayWatchdogRecoveryWorker(
             runningHealthy: Boolean,
             startupAttemptActive: Boolean = false,
             startupUptimeSeconds: Long = 0L,
-            startupGracePeriodSeconds: Long = GatewayWatchdogReceiver.resolveStartingRecoveryGracePeriodSeconds(
-                ExecutionRuntime.PROROOT,
-            ),
+            startupRuntime: ExecutionRuntime = ExecutionRuntime.PROROOT,
             runningUptimeSeconds: Long = Long.MAX_VALUE,
             startupDeadlineExpired: Boolean? = null,
         ): RecoveryAction {
-            if (status == GatewayStatus.STOPPING) return RecoveryAction.NONE
-            val startupExpired = startupDeadlineExpired ?: (startupUptimeSeconds >= startupGracePeriodSeconds)
-            if (startupAttemptActive && !startupExpired) {
+            if (
+                GatewayWatchdogReceiver.shouldDeferRecovery(
+                    status, serviceActive, startupRuntime,
+                    startupAttemptActive, startupUptimeSeconds, startupDeadlineExpired,
+                )
+            ) {
                 return RecoveryAction.NONE
             }
 
@@ -78,10 +79,11 @@ class GatewayWatchdogRecoveryWorker(
                     }
                 }
                 GatewayStatus.STARTING -> {
-                    if (startupExpired) {
-                        RecoveryAction.RESTART
+                    if (startupRuntime == ExecutionRuntime.PROOT && startupAttemptActive) {
+                        // Only the service was lost. START rejoins the existing attempt without stopping it.
+                        RecoveryAction.START
                     } else {
-                        RecoveryAction.NONE
+                        RecoveryAction.RESTART
                     }
                 }
                 GatewayStatus.STOPPING -> RecoveryAction.NONE
@@ -105,11 +107,11 @@ class GatewayWatchdogRecoveryWorker(
             return Result.success()
         }
 
-        val processManager = GatewayService.processManager
-        var gatewayState = processManager?.gatewayState?.value
-        var status = gatewayState?.status
-        val serviceActive = GatewayService.isInstanceActive
+        val selectedRuntime = ExecutionRuntime.fromStorageValue(prefs.executionRuntime.first())
         val survivorMetadata = prefs.getGatewaySurvivorMetadata()
+        val processManager = GatewayService.processManager
+        val probeHealthy = processManager == null || processManager.gatewayState.value.status != GatewayStatus.RUNNING ||
+            processManager.probeGatewayHealth(timeoutMs = HEALTH_PROBE_TIMEOUT_MS)
         val startupAttemptAgeSeconds = resolveGatewaySurvivorStartupAttemptAgeSeconds(
             liveStartupAttemptAgeSeconds = processManager?.startupAttemptAgeSeconds(),
             processManagerAvailable = processManager != null,
@@ -117,7 +119,6 @@ class GatewayWatchdogRecoveryWorker(
             nowEpochMs = System.currentTimeMillis(),
         )
         val startupAttemptActive = startupAttemptAgeSeconds != null
-        val selectedRuntime = ExecutionRuntime.fromStorageValue(prefs.executionRuntime.first())
         val runtime = resolveGatewaySurvivorRuntime(
             startupAttemptActive = startupAttemptActive,
             runningRuntime = processManager?.runningExecutionRuntime,
@@ -125,19 +126,10 @@ class GatewayWatchdogRecoveryWorker(
             survivorMetadata = survivorMetadata,
             selectedRuntime = selectedRuntime,
         )
-        val startupGracePeriodSeconds = GatewayWatchdogReceiver.resolveStartingRecoveryGracePeriodSeconds(runtime)
-        val runningHealthy = if (status == GatewayStatus.RUNNING) {
-            val healthy = processManager?.probeGatewayHealth(timeoutMs = HEALTH_PROBE_TIMEOUT_MS) == true
-            gatewayState = processManager?.gatewayState?.value ?: gatewayState
-            status = gatewayState?.status ?: status
-            if (status != GatewayStatus.RUNNING) {
-                true
-            } else {
-                healthy
-            }
-        } else {
-            true
-        }
+        val gatewayState = processManager?.gatewayState?.value
+        val status = gatewayState?.status
+        val serviceActive = GatewayService.isInstanceActive
+        val runningHealthy = status != GatewayStatus.RUNNING || probeHealthy
         val runningUptimeSeconds = if (status == GatewayStatus.RUNNING) {
             gatewayState?.uptime ?: 0L
         } else {
@@ -149,7 +141,7 @@ class GatewayWatchdogRecoveryWorker(
             runningHealthy = runningHealthy,
             startupAttemptActive = startupAttemptActive,
             startupUptimeSeconds = startupAttemptAgeSeconds ?: 0L,
-            startupGracePeriodSeconds = startupGracePeriodSeconds,
+            startupRuntime = runtime,
             runningUptimeSeconds = runningUptimeSeconds,
             startupDeadlineExpired = GatewayWatchdogReceiver.resolveLiveStartupDeadlineExpired(
                 state = gatewayState,
@@ -164,6 +156,17 @@ class GatewayWatchdogRecoveryWorker(
 
         return try {
             setForeground(createForegroundInfo())
+            if (recoveryAction == RecoveryAction.RESTART && processManager != null) {
+                val current = processManager.gatewayState.value
+                // Foreground promotion can race with readiness, STOP or a replacement attempt.
+                if (
+                    current.status != status ||
+                    current.startupAttemptGeneration != gatewayState?.startupAttemptGeneration ||
+                    processManager.startingExecutionRuntime == ExecutionRuntime.PROOT
+                ) {
+                    return Result.success()
+                }
+            }
             when (recoveryAction) {
                 RecoveryAction.ATTACH -> {
                     processManager?.appendGatewayDiagnosticLog(

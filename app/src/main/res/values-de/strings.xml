@@ -74,19 +74,19 @@ Er wird nicht an unsere Server gesendet.</string>
     <string name="onboarding_signal_desc">Mit Telefonnummer verbinden</string>
     <string name="onboarding_channel_note">Die Kanalintegration kann auch in den Einstellungen nach dem Start des Gateways konfiguriert werden</string>
     <!-- Dashboard -->
-    <string name="dashboard_cd_settings">Einstellungen</string>
+    <string name="dashboard_web">OpenClaw-Dashboard</string>
+    <string name="dashboard_accounts_models">Konten und Modelle</string>
+    <string name="dashboard_web_start">Starten Sie das Gateway, um Konten, Modelle und Kanäle im OpenClaw-Dashboard zu verwalten.</string>
+    <string name="dashboard_device_tools">Gerätetools</string>
+    <string name="dashboard_open_failed">Das Dashboard konnte nicht geöffnet werden. Prüfen Sie, ob das Gateway läuft und ein Browser verfügbar ist.</string>
     <string name="dashboard_status_running">Läuft</string>
     <string name="dashboard_status_starting">Wird gestartet…</string>
     <string name="dashboard_status_stopping">Wird gestoppt…</string>
     <string name="dashboard_status_error">Fehler</string>
     <string name="dashboard_status_stopped">Gestoppt</string>
     <string name="dashboard_btn_start">Starten</string>
-    <string name="dashboard_apikey_required_title">API-Schlüssel erforderlich</string>
-    <string name="dashboard_apikey_required_message">Bitte geben Sie in den Einstellungen einen API-Schlüssel ein, bevor Sie das Gateway starten.</string>
-    <string name="dashboard_apikey_go_settings">Zu Einstellungen</string>
-    <string name="dashboard_apikey_dismiss">Später</string>
     <string name="dashboard_runtime_change_required_title">Änderung der Laufzeitumgebung erforderlich</string>
-    <string name="dashboard_runtime_change_required_message">Die aktuelle Laufzeitumgebung kann OpenClaw möglicherweise nicht ausführen. Ändere in Einstellungen &gt; Tools die Laufzeitumgebung zu proot (Stabilität) und starte das Gateway dann erneut. Sende nach der Änderung bitte ein Bug-Report-ZIP aus den Tools. Das hilft sehr bei der Verbesserung der App.</string>
+    <string name="dashboard_runtime_change_required_message">Wählen Sie in den Gerätetools die Laufzeit proot (Stabilität) und starten Sie das Gateway neu. Bitte senden Sie uns über die Gerätetools einen Fehlerbericht als ZIP-Datei.</string>
     <string name="dashboard_runtime_change_required_action">Zu den Tools</string>
     <string name="dashboard_btn_stop">Stoppen</string>
     <string name="dashboard_btn_restart">Neustarten</string>

@@ -79,19 +79,19 @@ No se envía a nuestros servidores.</string>
     <string name="onboarding_channel_note">La integración de canales también se puede configurar en Configuración después de iniciar el gateway</string>
 
     <!-- Dashboard -->
-    <string name="dashboard_cd_settings">Configuración</string>
+    <string name="dashboard_web">Panel de OpenClaw</string>
+    <string name="dashboard_accounts_models">Cuentas y modelos</string>
+    <string name="dashboard_web_start">Inicie la puerta de enlace para gestionar cuentas, modelos y canales en el panel de OpenClaw.</string>
+    <string name="dashboard_device_tools">Herramientas del dispositivo</string>
+    <string name="dashboard_open_failed">No se pudo abrir el panel. Compruebe que la puerta de enlace esté activa y que haya un navegador disponible.</string>
     <string name="dashboard_status_running">En ejecución</string>
     <string name="dashboard_status_starting">Iniciando…</string>
     <string name="dashboard_status_stopping">Deteniendo…</string>
     <string name="dashboard_status_error">Error</string>
     <string name="dashboard_status_stopped">Detenido</string>
     <string name="dashboard_btn_start">Iniciar</string>
-    <string name="dashboard_apikey_required_title">Se requiere clave de API</string>
-    <string name="dashboard_apikey_required_message">Configura tu clave de API en Ajustes antes de iniciar el gateway.</string>
-    <string name="dashboard_apikey_go_settings">Ir a Ajustes</string>
-    <string name="dashboard_apikey_dismiss">Después</string>
     <string name="dashboard_runtime_change_required_title">Se requiere cambiar el runtime de ejecución</string>
-    <string name="dashboard_runtime_change_required_message">El runtime de ejecución actual puede fallar al ejecutar OpenClaw. En Ajustes &gt; Herramientas, cambia el runtime de ejecución a proot (estabilidad) y luego inicia el gateway de nuevo. Después de cambiar el runtime, envía un ZIP de informe de errores desde Herramientas. Ayuda mucho a mejorar la app.</string>
+    <string name="dashboard_runtime_change_required_message">En Herramientas del dispositivo, seleccione proot (estabilidad) y reinicie la puerta de enlace. Envíenos un informe de errores en formato ZIP desde esas herramientas.</string>
     <string name="dashboard_runtime_change_required_action">Ir a Herramientas</string>
     <string name="dashboard_btn_stop">Detener</string>
     <string name="dashboard_btn_restart">Reiniciar</string>

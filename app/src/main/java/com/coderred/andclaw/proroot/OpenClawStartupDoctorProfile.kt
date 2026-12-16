@@ -23,14 +23,19 @@ internal fun buildOpenClawStartupDoctorProfileScript(): String = """
     if (realpathSync(targetPath) !== targetPath) fail('contribution module must not be an alias');
     const targetURL = pathToFileURL(targetPath).href;
     // The compact dist joins adjacent declarations with `}` and quotes its lazy import with backticks.
-    const opener = /(?:^|(?<=\}))async function runDoctorHealthContributionList\(([A-Za-z_]\w*), ?([A-Za-z_]\w*)\) ?\{/gm;
+    const opener = /(?:^|(?<=\}))async function runDoctorHealthContributionList\(([A-Za-z_]\w*), ?([A-Za-z_]\w*)(?:, ?([A-Za-z_]\w*)=false)?\) ?\{/gm;
     const selector = /(?:^|(?<=\}))async function selectPostActivationInspections\([A-Za-z_]\w*\) ?\{/gm;
+    const coreLoader = /(?:^|(?<=\}))async function loadCoreHealthChecksById\(\) ?\{/gm;
+    const checkResolver = /(?:^|(?<=\}))function resolveContributionHealthChecks\([A-Za-z_]\w*, ?[A-Za-z_]\w*\) ?\{/gm;
     const lateImports = ['"', '`'].map(quote => 'await import(' + quote + './' + candidates[0] + quote + ')');
     const activationKey = 'andclaw.startup-doctor-profile.activate';
     const activationSymbol = Symbol.for(activationKey);
-    function hasOne(source, text) {
-      const first = source.indexOf(text);
-      return first !== -1 && source.indexOf(text, first + text.length) === -1;
+    function hasSupportedImports(source, text) {
+      const parts = source.split(text);
+      if (parts.length === 2) return true;
+      // 2026.12.10 reuses the same module for deferred work after the initial list runs.
+      return parts.length === 3 && /\{runDoctorHealthContributions:[A-Za-z_]\w*\}=$/.test(parts[0]) &&
+        parts[1].endsWith('await(') && parts[2].startsWith(').runDoctorAfterRestartContributions(');
     }
     let flowURL;
     let flowPath;
@@ -41,14 +46,29 @@ internal fun buildOpenClawStartupDoctorProfileScript(): String = """
       const source = readFileSync(candidate, 'utf8');
       if (!source.includes(candidates[0])) continue;
       const matches = lateImports.filter(text => source.includes(text));
-      if (flowURL || matches.length !== 1 || !hasOne(source, matches[0]) || realpathSync(candidate) !== candidate) {
+      if (flowURL || matches.length !== 1 || !hasSupportedImports(source, matches[0]) || realpathSync(candidate) !== candidate) {
         fail('ambiguous Doctor flow');
       }
       flowPath = candidate;
       lateImport = matches[0];
       flowURL = pathToFileURL(candidate).href;
     }
-    const injection = parameter => `
+    // 2026.12.12 removed the selector, but still resolves both inline checks and core IDs.
+    const resolvedInspections = `
+      const andClawCore = await loadCoreHealthChecksById();
+      if (!(andClawCore instanceof Map)) throw new Error('[andClaw] Startup Doctor profile contract: invalid core checks');
+      const andClawSelections = [];
+      for (const contribution of andClawContributions) {
+        if (contribution.required || contribution.updateWork?.kind !== 'inspection' || contribution.updateWork.repairs ||
+            contribution.id === 'doctor:session-snapshots' || contribution.id === 'doctor:workspace-status') continue;
+        const checks = resolveContributionHealthChecks(contribution, andClawCore);
+        if (!Array.isArray(checks)) throw new Error('[andClaw] Startup Doctor profile contract: invalid resolved checks');
+        if (checks.length && checks.every(check => check.updateReadiness === undefined && check.repair === undefined)) {
+          andClawSelections.push({ contribution, checks });
+        }
+      }
+    `;
+    const injection = (parameter, selection) => `
       const andClawContributions = ${'$'}{parameter};
       if (!Array.isArray(andClawContributions)) throw new Error('[andClaw] Startup Doctor profile contract: invalid contributions');
       const andClawEntries = new Set(andClawContributions);
@@ -66,7 +86,7 @@ internal fun buildOpenClawStartupDoctorProfileScript(): String = """
         }
         andClawIds.add(entry.id);
       }
-      const andClawSelections = await selectPostActivationInspections(andClawContributions);
+      ${'$'}{selection}
       if (!Array.isArray(andClawSelections)) throw new Error('[andClaw] Startup Doctor profile contract: invalid selector result');
       const andClawOptional = new Set();
       for (const selection of andClawSelections) {
@@ -107,12 +127,27 @@ internal fun buildOpenClawStartupDoctorProfileScript(): String = """
       const result = nextLoad(url, context);
       const source = moduleSource(result);
       const openers = [...source.matchAll(opener)];
-      if (openers.length !== 1 || [...source.matchAll(selector)].length !== 1 ||
+      const selectors = [...source.matchAll(selector)];
+      if (openers.length !== 1 || selectors.length > 1 ||
           source.includes('andClawStartupDoctorProfileApplied')) fail('unsupported contribution source');
+      const [, , contributions, afterRestart] = openers[0];
+      if (afterRestart && !source.includes('async function runDoctorAfterRestartContributions(')) {
+        fail('unsupported contribution source');
+      }
+      if (!selectors.length && (!afterRestart || source.includes('selectPostActivationInspections') ||
+          !source.includes('recordUpdateDoctorDeferredInspectionChecks([])') ||
+          [...source.matchAll(coreLoader)].length !== 1 || [...source.matchAll(checkResolver)].length !== 1)) {
+        fail('unsupported contribution source');
+      }
+      // Deferred entries have already passed the startup filter. Run the original queue intact.
+      const filter = injection(contributions, selectors.length
+        ? 'const andClawSelections = await selectPostActivationInspections(andClawContributions);'
+        : resolvedInspections);
+      const startupFilter = afterRestart ? 'if (!' + afterRestart + ') {' + filter + '}' : filter;
       loaded = true;
       stopHook();
       return { ...result, source: 'let andClawStartupDoctorProfileApplied = false;\n' +
-        source.replace(openers[0][0], header => header + injection(openers[0][2])) };
+        source.replace(openers[0][0], header => header + startupFilter) };
     }
     if (globalThis[activationSymbol] !== undefined) fail('duplicate profile activation');
     globalThis[activationSymbol] = () => {
@@ -128,7 +163,7 @@ internal fun buildOpenClawStartupDoctorProfileScript(): String = """
         }
         const result = nextLoad(url, context);
         const source = moduleSource(result);
-        if (!hasOne(source, lateImport) || source.includes(activationKey)) fail('unsupported Doctor flow source');
+        if (!hasSupportedImports(source, lateImport) || source.includes(activationKey)) fail('unsupported Doctor flow source');
         stopHook();
         // No global loader remains active during config/schema work or after contribution import.
         return { ...result, source: source.replace(lateImport,

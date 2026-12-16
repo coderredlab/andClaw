@@ -33,7 +33,7 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
         private const val HEALTH_PROBE_TIMEOUT_MS = 20_000L
         private const val RUNNING_UNHEALTHY_RECOVERY_THRESHOLD = 3
         private const val STARTING_RECOVERY_GRACE_PERIOD_SECONDS = GATEWAY_STARTUP_PHASE_TIMEOUT_MS / 1_000L
-        private const val PROOT_STARTING_RECOVERY_GRACE_PERIOD_SECONDS = 21_600L
+        private const val PROOT_SURVIVOR_RECOVERY_GRACE_PERIOD_SECONDS = 21_600L
         private val runningUnhealthyFailures = AtomicInteger(0)
 
         fun intervalMs(): Long = WATCHDOG_INTERVAL_MS
@@ -74,11 +74,24 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
             runningUnhealthyFailures.set(0)
         }
 
-        internal fun resolveStartingRecoveryGracePeriodSeconds(runtime: ExecutionRuntime): Long {
-            return when (runtime) {
-                ExecutionRuntime.PROOT -> PROOT_STARTING_RECOVERY_GRACE_PERIOD_SECONDS
-                ExecutionRuntime.PROROOT -> STARTING_RECOVERY_GRACE_PERIOD_SECONDS
+        internal fun shouldDeferRecovery(
+            status: GatewayStatus?,
+            serviceActive: Boolean,
+            startupRuntime: ExecutionRuntime,
+            startupAttemptActive: Boolean,
+            startupUptimeSeconds: Long,
+            startupDeadlineExpired: Boolean?,
+        ): Boolean {
+            if (status == GatewayStatus.STOPPING) return true
+            if (startupRuntime == ExecutionRuntime.PROOT) {
+                // A persisted launch without a ProcessManager is not a live startup owner.
+                if (status == null) {
+                    return startupAttemptActive && startupUptimeSeconds < PROOT_SURVIVOR_RECOVERY_GRACE_PERIOD_SECONDS
+                }
+                return status == GatewayStatus.STARTING && startupAttemptActive && serviceActive
             }
+            if (!startupAttemptActive && status != GatewayStatus.STARTING) return false
+            return !(startupDeadlineExpired ?: (startupUptimeSeconds >= STARTING_RECOVERY_GRACE_PERIOD_SECONDS))
         }
 
         internal fun resolveLiveStartupDeadlineExpired(
@@ -104,19 +117,17 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
             serviceActive: Boolean = true,
             startupAttemptActive: Boolean = false,
             startupUptimeSeconds: Long = 0L,
-            startupGracePeriodSeconds: Long = STARTING_RECOVERY_GRACE_PERIOD_SECONDS,
+            startupRuntime: ExecutionRuntime = ExecutionRuntime.PROROOT,
             previousRunningUnhealthyFailures: Int = 0,
             runningUnhealthyRecoveryThreshold: Int = RUNNING_UNHEALTHY_RECOVERY_THRESHOLD,
             startupDeadlineExpired: Boolean? = null,
         ): RecoveryDecision {
-            if (status == GatewayStatus.STOPPING) {
-                return RecoveryDecision(
-                    needsRecovery = false,
-                    nextRunningUnhealthyFailures = 0,
+            if (
+                shouldDeferRecovery(
+                    status, serviceActive, startupRuntime,
+                    startupAttemptActive, startupUptimeSeconds, startupDeadlineExpired,
                 )
-            }
-            val startupExpired = startupDeadlineExpired ?: (startupUptimeSeconds >= startupGracePeriodSeconds)
-            if (startupAttemptActive && !startupExpired) {
+            ) {
                 return RecoveryDecision(
                     needsRecovery = false,
                     nextRunningUnhealthyFailures = 0,
@@ -126,6 +137,7 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
             return when (status) {
                 null,
                 GatewayStatus.STOPPED,
+                GatewayStatus.STARTING,
                 GatewayStatus.ERROR -> RecoveryDecision(
                     needsRecovery = true,
                     nextRunningUnhealthyFailures = 0,
@@ -148,19 +160,6 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
                         RecoveryDecision(
                             needsRecovery = shouldRecover,
                             nextRunningUnhealthyFailures = if (shouldRecover) 0 else nextFailureCount,
-                        )
-                    }
-                }
-                GatewayStatus.STARTING -> {
-                    if (startupExpired) {
-                        RecoveryDecision(
-                            needsRecovery = true,
-                            nextRunningUnhealthyFailures = 0,
-                        )
-                    } else {
-                        RecoveryDecision(
-                            needsRecovery = false,
-                            nextRunningUnhealthyFailures = 0,
                         )
                     }
                 }
@@ -225,11 +224,12 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
                     return@launch
                 }
 
-                val processManager = GatewayService.processManager
-                var gatewayState = processManager?.gatewayState?.value
-                var status = gatewayState?.status
-                val serviceActive = GatewayService.isInstanceActive
+                val selectedRuntime = ExecutionRuntime.fromStorageValue(prefs.executionRuntime.first())
                 val survivorMetadata = prefs.getGatewaySurvivorMetadata()
+                val processManager = GatewayService.processManager
+                val probeHealthy = processManager == null || processManager.gatewayState.value.status != GatewayStatus.RUNNING ||
+                    processManager.probeGatewayHealth(timeoutMs = HEALTH_PROBE_TIMEOUT_MS)
+                // A new startup can replace the probed process while the health request is suspended.
                 val startupAttemptAgeSeconds = resolveGatewaySurvivorStartupAttemptAgeSeconds(
                     liveStartupAttemptAgeSeconds = processManager?.startupAttemptAgeSeconds(),
                     processManagerAvailable = processManager != null,
@@ -237,7 +237,6 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
                     nowEpochMs = System.currentTimeMillis(),
                 )
                 val startupAttemptActive = startupAttemptAgeSeconds != null
-                val selectedRuntime = ExecutionRuntime.fromStorageValue(prefs.executionRuntime.first())
                 val runtime = resolveGatewaySurvivorRuntime(
                     startupAttemptActive = startupAttemptActive,
                     runningRuntime = processManager?.runningExecutionRuntime,
@@ -245,28 +244,18 @@ class GatewayWatchdogReceiver : BroadcastReceiver() {
                     survivorMetadata = survivorMetadata,
                     selectedRuntime = selectedRuntime,
                 )
-                val startupGracePeriodSeconds = resolveStartingRecoveryGracePeriodSeconds(runtime)
+                val gatewayState = processManager?.gatewayState?.value
+                val status = gatewayState?.status
+                val serviceActive = GatewayService.isInstanceActive
+                val runningHealthy = status != GatewayStatus.RUNNING || probeHealthy
                 val previousRunningUnhealthyFailures = runningUnhealthyFailures.get()
-                val runningHealthy = if (status == GatewayStatus.RUNNING) {
-                    val healthy = processManager?.probeGatewayHealth(timeoutMs = HEALTH_PROBE_TIMEOUT_MS) == true
-                    // health probe 중 상태가 변했으면 갱신
-                    gatewayState = processManager?.gatewayState?.value ?: gatewayState
-                    status = gatewayState?.status ?: status
-                    if (status != GatewayStatus.RUNNING) {
-                        true
-                    } else {
-                        healthy
-                    }
-                } else {
-                    true
-                }
                 val decision = decideRecovery(
                     status = status,
                     runningHealthy = runningHealthy,
                     serviceActive = serviceActive,
                     startupAttemptActive = startupAttemptActive,
                     startupUptimeSeconds = startupAttemptAgeSeconds ?: 0L,
-                    startupGracePeriodSeconds = startupGracePeriodSeconds,
+                    startupRuntime = runtime,
                     previousRunningUnhealthyFailures = previousRunningUnhealthyFailures,
                     startupDeadlineExpired = resolveLiveStartupDeadlineExpired(
                         state = gatewayState,

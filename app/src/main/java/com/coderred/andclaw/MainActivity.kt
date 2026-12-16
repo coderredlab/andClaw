@@ -1,7 +1,6 @@
 package com.coderred.andclaw
 
 import android.content.Intent
-import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import androidx.compose.foundation.rememberScrollState
@@ -46,8 +45,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.navigation.compose.rememberNavController
-import com.coderred.andclaw.auth.OpenRouterAuth
 import com.coderred.andclaw.proroot.BundleUpdateOutcome
 import com.coderred.andclaw.proroot.BundleUpdateFailureType
 import com.coderred.andclaw.proroot.ExecutionRuntime
@@ -56,7 +53,8 @@ import com.coderred.andclaw.proroot.StartupCommandTerminationException
 import com.coderred.andclaw.receiver.GatewayWatchdogReceiver
 import com.coderred.andclaw.data.GatewayStatus
 import com.coderred.andclaw.data.SetupStep
-import com.coderred.andclaw.ui.navigation.AndClawNavGraph
+import com.coderred.andclaw.ui.screen.dashboard.DashboardScreen
+import com.coderred.andclaw.ui.screen.setup.SetupScreen
 import com.coderred.andclaw.ui.component.KeepScreenOnEffect
 import com.coderred.andclaw.service.GatewayService
 import com.coderred.andclaw.ui.theme.AndClawTheme
@@ -73,7 +71,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.Locale
 import kotlin.coroutines.resume
 
 private enum class StartupBundleUpdateStatus {
@@ -100,7 +97,6 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_OPEN_PAIRING_REQUESTS = "open_pairing_requests"
     }
 
-    private var authCallbackUri by mutableStateOf<Uri?>(null)
     private var openPairingRequestsOnLaunch by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -114,19 +110,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             AndClawTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    val navController = rememberNavController()
                     val isSetupCompleteRaw by app.preferencesManager.isSetupComplete
                         .collectAsState(initial = null)
-                    val isOnboardingCompleteRaw by app.preferencesManager.isOnboardingComplete
-                        .collectAsState(initial = null)
-
-                    if (isSetupCompleteRaw == null || isOnboardingCompleteRaw == null) {
+                    if (isSetupCompleteRaw == null) {
                         startupBundleUpdateScreen(step = SetupStep.CHECKING_PROROOT)
                         return@Surface
                     }
 
                     val isSetupComplete = isSetupCompleteRaw == true
-                    val isOnboardingComplete = isOnboardingCompleteRaw == true
 
                     var startupUpdateStatus by remember(isSetupComplete) {
                         mutableStateOf(
@@ -140,7 +131,7 @@ class MainActivity : ComponentActivity() {
                     var startupUpdateStep by remember(isSetupComplete) {
                         mutableStateOf(SetupStep.CHECKING_PROROOT)
                     }
-                    var hasCheckedOpenClawUpdatePrompt by remember(isSetupComplete, isOnboardingComplete) {
+                    var hasCheckedOpenClawUpdatePrompt by remember(isSetupComplete) {
                         mutableStateOf(false)
                     }
                     var startupOpenClawUpdatePrompt by remember {
@@ -156,10 +147,10 @@ class MainActivity : ComponentActivity() {
                         mutableStateOf<StartupOpenClawUpdateResult?>(null)
                     }
                     var showScopedRecoveryConfirmation by remember { mutableStateOf(false) }
-                    var hasCompletedOpenClawUpdatePromptCheck by remember(isSetupComplete, isOnboardingComplete) {
+                    var hasCompletedOpenClawUpdatePromptCheck by remember(isSetupComplete) {
                         mutableStateOf(false)
                     }
-                    var hasCheckedInAppReviewPrompt by remember(isSetupComplete, isOnboardingComplete) {
+                    var hasCheckedInAppReviewPrompt by remember(isSetupComplete) {
                         mutableStateOf(false)
                     }
                     val setupState by app.setupManager.state.collectAsState()
@@ -241,13 +232,12 @@ class MainActivity : ComponentActivity() {
 
                     LaunchedEffect(
                         isSetupComplete,
-                        isOnboardingComplete,
                         startupUpdateStatus,
                         startupOpenClawUpdateRunning,
                         startupOpenClawUpdateResult,
                         showScopedRecoveryConfirmation,
                     ) {
-                        if (!isSetupComplete || !isOnboardingComplete) return@LaunchedEffect
+                        if (!isSetupComplete) return@LaunchedEffect
                         if (startupUpdateStatus != StartupBundleUpdateStatus.DONE) return@LaunchedEffect
                         if (startupOpenClawUpdateRunning) return@LaunchedEffect
                         if (hasCheckedOpenClawUpdatePrompt) return@LaunchedEffect
@@ -283,7 +273,6 @@ class MainActivity : ComponentActivity() {
 
                     LaunchedEffect(
                         isSetupComplete,
-                        isOnboardingComplete,
                         startupUpdateStatus,
                         hasCompletedOpenClawUpdatePromptCheck,
                         startupOpenClawUpdatePrompt,
@@ -291,7 +280,7 @@ class MainActivity : ComponentActivity() {
                         startupOpenClawUpdateResult,
                         resumeSignal,
                     ) {
-                        if (!isSetupComplete || !isOnboardingComplete) return@LaunchedEffect
+                        if (!isSetupComplete) return@LaunchedEffect
                         if (startupUpdateStatus != StartupBundleUpdateStatus.DONE) return@LaunchedEffect
                         if (!hasCompletedOpenClawUpdatePromptCheck) return@LaunchedEffect
                         if (startupOpenClawUpdatePrompt != null || startupOpenClawUpdateRunning || startupOpenClawUpdateResult != null) {
@@ -330,16 +319,12 @@ class MainActivity : ComponentActivity() {
                             step = screenStep,
                             progress = screenProgress,
                         )
+                    } else if (!isSetupComplete) {
+                        SetupScreen()
                     } else {
-                        AndClawNavGraph(
-                            navController = navController,
-                            isSetupComplete = isSetupComplete,
-                            isOnboardingComplete = isOnboardingComplete,
-                            authCallbackUri = authCallbackUri,
+                        DashboardScreen(
                             openPairingRequestsOnLaunch = openPairingRequestsOnLaunch,
-                            onOpenPairingRequestsHandled = {
-                                openPairingRequestsOnLaunch = false
-                            },
+                            onOpenPairingRequestsHandled = { openPairingRequestsOnLaunch = false },
                         )
                     }
 
@@ -567,14 +552,6 @@ class MainActivity : ComponentActivity() {
         if (shouldOpenPairingRequests(intent)) {
             openPairingRequestsOnLaunch = true
             consumePairingLaunchSignal(intent)
-        }
-
-        val uri = intent?.data ?: return
-        if (uri.scheme == OpenRouterAuth.CALLBACK_SCHEME &&
-            uri.host == OpenRouterAuth.CALLBACK_HOST &&
-            uri.path == OpenRouterAuth.CALLBACK_PATH
-        ) {
-            authCallbackUri = uri
         }
     }
 

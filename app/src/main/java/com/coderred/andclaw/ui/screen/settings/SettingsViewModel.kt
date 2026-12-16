@@ -863,41 +863,6 @@ class SettingsViewModel(
     private var requestedOpenAiModeAfterCredential: OpenAiConnectionMode? = null
 
     init {
-        viewModelScope.launch(ioDispatcher) {
-            prefs.backfillSelectedModelProviderIfMissing()
-            val provider = prefs.apiProvider.first()
-            val openAiMode = prefs.openAiConnectionMode.first()
-            if (
-                provider == "openai" &&
-                openAiMode == OpenAiConnectionMode.CODEX_SUBSCRIPTION
-            ) {
-                _isCodexAuthenticated.value = detectCodexAuth()
-            } else if (provider == "github-copilot") {
-                refreshGitHubCopilotAuthStatusInternal()
-            }
-        }
-        viewModelScope.launch(ioDispatcher) {
-            // 게이트웨이가 아직 시작 중이면 RUNNING이 될 때까지 대기 후 조회
-            if (processManager.gatewayState.value.status == GatewayStatus.STARTING) {
-                waitForGatewayStatus(GatewayStatus.RUNNING, timeoutMs = 30_000L)
-                // WhatsApp provider 초기화 시간 확보
-                delay(3_000L)
-            }
-            refreshWhatsAppLinkStateInternal()
-        }
-        // 게이트웨이 상태가 RUNNING으로 전환될 때 WhatsApp 상태를 자동 갱신한다.
-        viewModelScope.launch {
-            var previousStatus: GatewayStatus? = null
-            processManager.gatewayState.collect { state ->
-                val currentStatus = state.status
-                if (currentStatus == GatewayStatus.RUNNING && previousStatus != GatewayStatus.RUNNING) {
-                    // WhatsApp provider 초기화 시간 확보 후 갱신
-                    delay(3_000L)
-                    withContext(Dispatchers.IO) { refreshWhatsAppLinkStateInternal() }
-                }
-                previousStatus = currentStatus
-            }
-        }
         refreshOpenClawUpdateInfo()
     }
 
@@ -908,6 +873,10 @@ class SettingsViewModel(
 
     fun setChargeOnlyMode(enabled: Boolean) {
         viewModelScope.launch { prefs.setChargeOnlyMode(enabled) }
+    }
+
+    fun consumeRuntimeRestartHint() {
+        _runtimeRestartHintNonce.value = 0L
     }
 
     fun setExecutionRuntime(runtime: String) {

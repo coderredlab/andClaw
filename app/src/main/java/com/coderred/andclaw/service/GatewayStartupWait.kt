@@ -5,6 +5,7 @@ import com.coderred.andclaw.data.GatewayState
 import com.coderred.andclaw.data.GatewayStatus
 import com.coderred.andclaw.data.gatewayStartupDeadlineElapsedMs
 import com.coderred.andclaw.data.gatewayStartupPhase
+import com.coderred.andclaw.proroot.ExecutionRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -21,11 +22,11 @@ internal enum class GatewayStartupWaitResult(
     STOPPED(status = GatewayStatus.STOPPED),
     PREPARATION_TIMEOUT(timedOutPhase = GatewayStartupPhase.PREPARATION),
     GATEWAY_TIMEOUT(timedOutPhase = GatewayStartupPhase.GATEWAY),
-    LEGACY_TIMEOUT,
 }
 
-internal suspend fun awaitGatewayStartupWithinPhaseBudgets(
+internal suspend fun awaitGatewayStartupResult(
     states: StateFlow<GatewayState>,
+    runtime: ExecutionRuntime,
     nowElapsedMs: () -> Long,
 ): GatewayStartupWaitResult {
     var state = states.value
@@ -39,15 +40,16 @@ internal suspend fun awaitGatewayStartupWithinPhaseBudgets(
             GatewayStatus.RUNNING -> return GatewayStartupWaitResult.RUNNING
             GatewayStatus.ERROR -> return GatewayStartupWaitResult.ERROR
             GatewayStatus.STOPPED -> return GatewayStartupWaitResult.STOPPED
-            GatewayStatus.STOPPING -> {
-                // Startup has ended; wait for the existing stop barrier, not another startup budget.
-                state = states.first {
-                    it.status != GatewayStatus.STOPPING ||
-                        (it.startupAttemptGeneration >= 0L && it.startupAttemptGeneration != generation)
-                }
-                continue
+            GatewayStatus.STARTING, GatewayStatus.STOPPING -> Unit
+        }
+
+        // STOPPING belongs to the stop barrier. PROOT startup has no elapsed-time limit.
+        if (state.status == GatewayStatus.STOPPING || runtime == ExecutionRuntime.PROOT) {
+            state = states.first {
+                it.status != state.status ||
+                    (it.startupAttemptGeneration >= 0L && it.startupAttemptGeneration != generation)
             }
-            GatewayStatus.STARTING -> Unit
+            continue
         }
 
         val phase = gatewayStartupPhase(state)

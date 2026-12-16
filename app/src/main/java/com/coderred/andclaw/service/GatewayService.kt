@@ -48,12 +48,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONArray
 import java.io.File
@@ -159,16 +160,19 @@ internal suspend fun <T> withTimedGatewayWakeLock(
 }
 
 internal suspend fun startGatewayForOpenAiTransition(
-    fixedRuntimeTimeoutMs: Long,
+    actionJob: Job,
+    wakeLockTimeoutMs: Long,
     withWakeLock: suspend (Long, suspend () -> Boolean) -> Boolean,
     beforeStart: suspend () -> Unit = {},
     startGateway: suspend () -> Unit,
-    awaitStartupStatus: suspend (Long) -> GatewayStatus?,
+    awaitStartupStatus: suspend () -> GatewayStatus?,
 ): Boolean {
-    return withWakeLock(fixedRuntimeTimeoutMs) {
+    return withWakeLock(wakeLockTimeoutMs) {
         beforeStart()
         startGateway()
-        awaitStartupStatus(fixedRuntimeTimeoutMs) == GatewayStatus.RUNNING
+        // Rollback protects credential restoration with NonCancellable, but STOP must
+        // still be able to cancel the readiness wait before joining this action.
+        withContext(actionJob) { awaitStartupStatus() } == GatewayStatus.RUNNING
     }
 }
 
@@ -699,10 +703,8 @@ class GatewayService : Service() {
         // Bundle update policy 기본 최대치(20분) + startup 두 단계(최대 20분) + 여유(1분)
         private const val START_WAKE_LOCK_TIMEOUT_BACKGROUND_MS =
             20L * 60L * 1000L + GATEWAY_STARTUP_MAX_TIMEOUT_MS + 60L * 1000L
-        private const val START_TERMINAL_WAIT_TIMEOUT_MS = GATEWAY_STARTUP_MAX_TIMEOUT_MS
-        private const val RESTART_WAKE_LOCK_TIMEOUT_MS = GATEWAY_STARTUP_MAX_TIMEOUT_MS
-        private const val PROOT_START_TERMINAL_WAIT_TIMEOUT_MS = 6L * 60L * 60L * 1000L
-        private const val PROOT_RESTART_WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        // Android releases this lock even if PROOT is still starting. It is not a startup deadline.
+        private const val PROOT_START_WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 60L * 1000L
         private const val ATTACH_HEALTH_PROBE_TIMEOUT_MS = 8_000L
         private const val STICKY_PREFLIGHT_HEALTH_PROBE_TIMEOUT_MS = 2_500L
         private const val WHATSAPP_LOGIN_WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 1000L
@@ -729,23 +731,15 @@ class GatewayService : Service() {
         private const val DIAGNOSTIC_SOURCE_MAX_LENGTH = 80
         const val VALIDATION_RESULT_FILE_NAME = "gateway-runtime-validation.json"
 
-        internal fun resolveGatewayStartupTerminalTimeoutMs(runtime: ExecutionRuntime): Long {
-            return when (runtime) {
-                ExecutionRuntime.PROOT -> PROOT_START_TERMINAL_WAIT_TIMEOUT_MS
-                ExecutionRuntime.PROROOT -> START_TERMINAL_WAIT_TIMEOUT_MS
+        internal fun resolveGatewayStartupWakeLockTimeoutMs(runtime: ExecutionRuntime): Long =
+            when (runtime) {
+                ExecutionRuntime.PROOT -> PROOT_START_WAKE_LOCK_TIMEOUT_MS
+                ExecutionRuntime.PROROOT -> START_WAKE_LOCK_TIMEOUT_MS
             }
-        }
-
-        internal fun resolveGatewayRestartTimeoutMs(runtime: ExecutionRuntime): Long {
-            return when (runtime) {
-                ExecutionRuntime.PROOT -> PROOT_RESTART_WAKE_LOCK_TIMEOUT_MS
-                ExecutionRuntime.PROROOT -> RESTART_WAKE_LOCK_TIMEOUT_MS
-            }
-        }
 
         internal data class GatewayRestartRuntimeAttempt(
             val runtime: ExecutionRuntime,
-            val timeoutMs: Long,
+            val wakeLockTimeoutMs: Long,
         )
 
         internal fun captureGatewayRestartRuntimeAttempt(
@@ -753,7 +747,7 @@ class GatewayService : Service() {
         ): GatewayRestartRuntimeAttempt =
             GatewayRestartRuntimeAttempt(
                 runtime = targetRuntime,
-                timeoutMs = resolveGatewayRestartTimeoutMs(targetRuntime),
+                wakeLockTimeoutMs = resolveGatewayStartupWakeLockTimeoutMs(targetRuntime),
             )
 
         @Volatile
@@ -1495,9 +1489,8 @@ class GatewayService : Service() {
                         survivorMetadata = survivorMetadata,
                         selectedRuntime = resolveExecutionRuntimeForStartup(),
                     )
-                    val startupTimeoutMs = resolveGatewayStartupTerminalTimeoutMs(startupRuntime)
-                    withTimedWakeLock(startupTimeoutMs) {
-                        val finalStatus = awaitGatewayStartupTerminalState(startupRuntime, startupTimeoutMs)
+                    withTimedWakeLock(resolveGatewayStartupWakeLockTimeoutMs(startupRuntime)) {
+                        val finalStatus = awaitGatewayStartupTerminalState(startupRuntime)
                         if (!isActionCurrent(actionToken)) return@withTimedWakeLock
                         handleStartupOutcome(finalStatus, actionToken)
                     }
@@ -1860,13 +1853,19 @@ class GatewayService : Service() {
     private suspend fun prepareCanonicalLaunchConfig(app: AndClawApp): GatewayLaunchConfigSnapshot {
         return prepareGatewayLaunchConfigAfterCanonicalMigration(
             migrate = {
-                OpenAiCanonicalMigrationCoordinator(
-                    preferencesManager = prefs,
-                    rootfsDir = app.prorootManager.rootfsDir,
-                ).migrateIfNeeded()
+                // Only a legacy Android selection needs migration. Reapplying an old mode
+                // after web sign-in would reorder accounts and rewrite the selected provider.
+                val legacy = prefs.getOpenAiMigrationPreferencesSnapshot()
+                val needsMigration = legacy.hasLegacyActiveReference ||
+                    legacy.activeProvider == "openai" || !legacy.preferenceApiKey.isNullOrBlank()
+                if (!legacy.migrationComplete && needsMigration) {
+                    OpenAiCanonicalMigrationCoordinator(
+                        preferencesManager = prefs,
+                        rootfsDir = app.prorootManager.rootfsDir,
+                    ).migrateIfNeeded()
+                }
             },
             readLaunchConfig = {
-                prefs.ensureCurrentProviderModelSelection()
                 prefs.getGatewayLaunchConfigSnapshot()
             },
         )
@@ -1910,6 +1909,7 @@ class GatewayService : Service() {
         var runtimeRollbackSnapshot: OpenAiTransitionRuntimeRollbackSnapshot? = null
         var authSelectionRollbackSnapshot: OpenClawAuthProfileStore.OpenAiSelectionSnapshot? = null
         var managedConfigRollbackSnapshot: OpenAiCanonicalRuntimeState.ManagedConfigSnapshot? = null
+        val transitionActionJob = currentCoroutineContext().job
         val coordinator = OpenAiConnectionTransitionCoordinator(
             backend = object : OpenAiConnectionTransitionCoordinator.Backend {
                 override suspend fun currentMode(): OpenAiConnectionMode =
@@ -1994,9 +1994,9 @@ class GatewayService : Service() {
                         "Persisted OpenAI mode does not match process launch snapshot."
                     }
                     val launchRuntime = executionRuntimeSnapshot.runtimeForNextStart()
-                    val fixedRuntimeTimeoutMs = resolveGatewayStartupTerminalTimeoutMs(launchRuntime)
                     return startGatewayForOpenAiTransition(
-                        fixedRuntimeTimeoutMs = fixedRuntimeTimeoutMs,
+                        actionJob = transitionActionJob,
+                        wakeLockTimeoutMs = resolveGatewayStartupWakeLockTimeoutMs(launchRuntime),
                         withWakeLock = { timeoutMs, block ->
                             withTimedWakeLock(timeoutMs, block)
                         },
@@ -2012,9 +2012,7 @@ class GatewayService : Service() {
                                 runtimeOverride = launchRuntime,
                             )
                         },
-                        awaitStartupStatus = { timeoutMs ->
-                            awaitGatewayStartupTerminalState(launchRuntime, timeoutMs)
-                        },
+                        awaitStartupStatus = { awaitGatewayStartupTerminalState(launchRuntime) },
                     )
                 }
 
@@ -2317,13 +2315,12 @@ class GatewayService : Service() {
             false
         }
         val runtime = activeStartingRuntime ?: resolveExecutionRuntimeForStartup()
-        val startupTimeoutMs = resolveGatewayStartupTerminalTimeoutMs(runtime)
 
         val startWakeLockTimeoutMs = resolveStartWakeLockTimeoutMs(
             fromWatchdog = fromWatchdog,
             userInitiated = userInitiated,
             bundleUpdateRequired = bundleUpdateRequired,
-        ).coerceAtLeast(startupTimeoutMs)
+        ).coerceAtLeast(resolveGatewayStartupWakeLockTimeoutMs(runtime))
 
         // 사용자가 START를 요청한 순간부터 desired-running 상태를 유지한다.
         // 단, bundle update가 끝나기 전에는 watchdog를 예약하지 않아
@@ -2344,7 +2341,7 @@ class GatewayService : Service() {
                 "[andClaw][Diag] start_rejoin runtime=${activeStartingRuntime.storageValue}",
             )
             withTimedWakeLock(startWakeLockTimeoutMs) {
-                val finalStatus = awaitGatewayStartupTerminalState(runtime, startupTimeoutMs)
+                val finalStatus = awaitGatewayStartupTerminalState(runtime)
                 if (!isActionCurrent(actionToken)) return@withTimedWakeLock
                 handleStartupOutcome(finalStatus, actionToken)
             }
@@ -2415,17 +2412,6 @@ class GatewayService : Service() {
                 return@withTimedWakeLock
             }
 
-            if (launchConfig.selectedModelEntries.isEmpty()) {
-                pm.appendGatewayDiagnosticLog(
-                    buildStartupFailureDiagnosticLine(
-                        stage = "handle_start",
-                        cause = "missing_model_selection",
-                    ),
-                )
-                stopForMissingModelSelection(startId)
-                return@withTimedWakeLock
-            }
-
             if (!isActionCurrent(actionToken)) return@withTimedWakeLock
             pm.start(
                 launchConfig.apiProvider,
@@ -2463,7 +2449,7 @@ class GatewayService : Service() {
                 runtimeOverride = runtime,
             )
 
-            val finalStatus = awaitGatewayStartupTerminalState(runtime, startupTimeoutMs)
+            val finalStatus = awaitGatewayStartupTerminalState(runtime)
             if (!isActionCurrent(actionToken)) return@withTimedWakeLock
             handleStartupOutcome(finalStatus, actionToken)
         }
@@ -2514,7 +2500,7 @@ class GatewayService : Service() {
             targetRuntime = resolveExecutionRuntimeForStartup(),
         )
 
-        withTimedWakeLock(restartAttempt.timeoutMs) {
+        withTimedWakeLock(restartAttempt.wakeLockTimeoutMs) {
             if (!isActionCurrent(actionToken)) return@withTimedWakeLock
 
             val app = application as AndClawApp
@@ -2536,16 +2522,6 @@ class GatewayService : Service() {
             }
 
             if (!isActionCurrent(actionToken)) return@withTimedWakeLock
-            if (launchConfig.selectedModelEntries.isEmpty()) {
-                pm.appendGatewayDiagnosticLog(
-                    buildStartupFailureDiagnosticLine(
-                        stage = "handle_restart",
-                        cause = "missing_model_selection",
-                    ),
-                )
-                stopForMissingModelSelection(startId)
-                return@withTimedWakeLock
-            }
             val restartStarted = restartGatewayProcess(launchConfig, restartAttempt.runtime)
             if (!restartStarted) {
                 pm.appendGatewayDiagnosticLog(
@@ -2562,7 +2538,7 @@ class GatewayService : Service() {
             }
             // restart() confirms old ownership cleanup before scheduling the replacement.
             clearSurvivorMetadataAfterConfirmedStop()
-            val finalStatus = awaitGatewayStartupTerminalState(restartAttempt.runtime, restartAttempt.timeoutMs)
+            val finalStatus = awaitGatewayStartupTerminalState(restartAttempt.runtime)
             if (!isActionCurrent(actionToken)) return@withTimedWakeLock
             handleStartupOutcome(finalStatus, actionToken)
         }
@@ -2598,16 +2574,6 @@ class GatewayService : Service() {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                     }
                 },
-            )
-        }
-    }
-
-    private suspend fun stopForMissingModelSelection(startId: Int) {
-        withContext(Dispatchers.Main) {
-            actionScheduler.submitStop(
-                actionType = GatewayActionType.STOP,
-                startId = startId,
-                reason = GatewayStopReason.MISSING_MODEL,
             )
         }
     }
@@ -2821,30 +2787,10 @@ class GatewayService : Service() {
         )
     }
 
-    private suspend fun awaitGatewayStartupTerminalState(
-        runtime: ExecutionRuntime,
-        timeoutMs: Long,
-    ): GatewayStatus? {
-        val result = if (runtime == ExecutionRuntime.PROROOT) {
-            awaitGatewayStartupWithinPhaseBudgets(pm.gatewayState, SystemClock::elapsedRealtime)
-        } else {
-            val finalState = withTimeoutOrNull(timeoutMs) {
-                pm.gatewayState.first { state ->
-                    state.status == GatewayStatus.RUNNING ||
-                        state.status == GatewayStatus.ERROR ||
-                        state.status == GatewayStatus.STOPPED
-                }
-            }
-            when (finalState?.status) {
-                GatewayStatus.RUNNING -> GatewayStartupWaitResult.RUNNING
-                GatewayStatus.ERROR -> GatewayStartupWaitResult.ERROR
-                GatewayStatus.STOPPED -> GatewayStartupWaitResult.STOPPED
-                else -> GatewayStartupWaitResult.LEGACY_TIMEOUT
-            }
-        }
-        if (result.status == null) {
-            val timeoutDetail = result.timedOutPhase?.let { "phase_${it.name.lowercase()}" }
-                ?: "timeout_${timeoutMs}ms"
+    private suspend fun awaitGatewayStartupTerminalState(runtime: ExecutionRuntime): GatewayStatus? {
+        val result = awaitGatewayStartupResult(pm.gatewayState, runtime, SystemClock::elapsedRealtime)
+        if (result.timedOutPhase != null) {
+            val timeoutDetail = "phase_${result.timedOutPhase.name.lowercase()}"
             android.util.Log.w(
                 "GatewayService",
                 "Timed out waiting for gateway startup terminal state: $timeoutDetail",

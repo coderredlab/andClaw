@@ -80,7 +80,11 @@ It is not sent to our servers.</string>
     <string name="onboarding_channel_note">Channel integration can also be configured in Settings after starting the gateway</string>
 
     <!-- Dashboard -->
-    <string name="dashboard_cd_settings">Settings</string>
+    <string name="dashboard_web">OpenClaw dashboard</string>
+    <string name="dashboard_accounts_models">Accounts and models</string>
+    <string name="dashboard_web_start">Start the gateway to manage accounts, models, and channels in the OpenClaw dashboard.</string>
+    <string name="dashboard_device_tools">Device tools</string>
+    <string name="dashboard_open_failed">Could not open the dashboard. Check that the gateway is running and a browser is available.</string>
     <string name="dashboard_status_running">Running</string>
     <string name="dashboard_status_starting">Starting…</string>
     <string name="dashboard_status_stopping">Stopping…</string>
@@ -104,12 +108,8 @@ It is not sent to our servers.</string>
 Your user data (chats/sessions) will not be deleted, but recovery can take several minutes.
 
 Do not close or force-stop the app while recovery is in progress.</string>
-    <string name="dashboard_apikey_required_title">API key required</string>
-    <string name="dashboard_apikey_required_message">Please set up your API key in Settings before starting the gateway.</string>
-    <string name="dashboard_apikey_go_settings">Go to Settings</string>
-    <string name="dashboard_apikey_dismiss">Later</string>
     <string name="dashboard_runtime_change_required_title">Execution runtime change required</string>
-    <string name="dashboard_runtime_change_required_message">The current execution runtime may fail to run OpenClaw. In Settings &gt; Tools, change the execution runtime to proot (stability), then start the gateway again. After changing the runtime, please send a bug report ZIP from Tools. It helps improve the app.</string>
+    <string name="dashboard_runtime_change_required_message">In Device tools, switch the execution runtime to proot (stability), then restart the gateway. Please share a bug report ZIP from Device tools to help us improve the app.</string>
     <string name="dashboard_runtime_change_required_action">Go to Tools</string>
     <string name="dashboard_btn_stop">Stop</string>
     <string name="dashboard_btn_restart">Restart</string>

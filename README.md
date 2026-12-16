@@ -1,20 +1,24 @@
 # andClaw
 
 andClaw turns an Android phone into an on-device AI gateway host.
-It runs OpenClaw inside a `proroot` Ubuntu arm64 environment and provides a Jetpack Compose UI for setup, onboarding, pairing, and runtime control.
+It runs OpenClaw inside a `proroot` Ubuntu arm64 environment. The Android app installs and runs the gateway. The OpenClaw web dashboard manages accounts, models, and channels.
 
 Google Play: https://play.google.com/store/apps/details?id=com.coderred.andclaw
 
 ## Features
 
 - One-tap setup for rootfs, Node.js, system tools, OpenClaw, and Playwright Chromium
-- OpenRouter OAuth onboarding or manual API-key setup
-- Gateway lifecycle control from the Android UI
-- Provider and model configuration for OpenRouter, OpenAI, Anthropic, Google, and OpenAI Codex mode
-- Messaging channel integration for WhatsApp, Telegram, and Discord
-- WhatsApp QR pairing flow from inside the app
+- Start, stop, and restart the gateway from Android
+- Open the local OpenClaw dashboard directly in your browser
+- Manage provider accounts, models, and messaging channels such as WhatsApp, Telegram, and Discord in OpenClaw
+- Access battery options, runtime controls, logs, and maintenance from Device tools
 - Runtime recovery support through foreground service, boot auto-start, app-update restart, and watchdog recovery
 - Play Asset Delivery support for large install-time assets
+
+## First run
+
+After installation, tap **Start**. You can start the gateway before adding an account.
+Once the gateway is ready, tap **Accounts and models** to connect a provider and choose a model, or **Channels** to set up messaging. Both buttons open the corresponding page in the OpenClaw web dashboard.
 
 ## Requirements
 

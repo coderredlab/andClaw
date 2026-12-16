@@ -682,7 +682,9 @@ try {
   const stateDatabasePaths = await loadExports("openclaw-state-db.paths-", ["resolveOpenClawStateSqlitePath"]);
   const sqliteFilePaths = await loadExports("sqlite-files-", ["resolveSqliteDatabaseFilePaths"]);
   const { resolveSharedMainAuthAgentDir } = await loadExports("shared-main-dir-", ["resolveSharedMainAuthAgentDir"]);
-  const shared = await loadExports("path-resolve-", ["resolveSharedAuthStorePath", "reloadSharedAuthStoreOwnership"]);
+  // 2026.12.10 moved the async ownership reader to sqlite; path resolution stays in path-resolve.
+  const shared = await loadExports(["path-resolve-", "sqlite-"],
+    ["resolveSharedAuthStorePath", "reloadSharedAuthStoreOwnership"]);
   const roster = await loadExports("agent-roster-", ["listAgentIds", "listAgentEntries", "readAgentRosterProperty"]);
   const agentIds = await loadExports("agent-id-", ["normalizeAgentId"]);
   const agents = await loadExports("agent-scope-config-", ["resolveAgentDir"]);

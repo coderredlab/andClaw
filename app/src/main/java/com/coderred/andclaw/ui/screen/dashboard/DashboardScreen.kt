@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Cable
 import androidx.compose.material.icons.filled.Close
@@ -41,7 +40,12 @@ import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -96,25 +100,24 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.coderred.andclaw.R
-import com.coderred.andclaw.data.SetupStep
 import com.coderred.andclaw.data.GatewayStatus
 import com.coderred.andclaw.data.PairingRequest
 import com.coderred.andclaw.proroot.BundleUpdateFailureState
 import com.coderred.andclaw.ui.component.KeepScreenOnEffect
 import com.coderred.andclaw.ui.component.SessionLogsDialog
-import com.coderred.andclaw.ui.screen.settings.SETTINGS_SECTION_TOOLS
+import com.coderred.andclaw.ui.screen.settings.DeviceToolsSheet
 import com.coderred.andclaw.ui.theme.StatusError
 import com.coderred.andclaw.ui.theme.StatusRunning
 import com.coderred.andclaw.ui.theme.StatusStopped
 import com.coderred.andclaw.ui.theme.StatusWarning
 import java.text.DateFormat
 import java.util.Date
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
-    onNavigateToSettings: (String?, String?) -> Unit,
+    openPairingRequestsOnLaunch: Boolean = false,
+    onOpenPairingRequestsHandled: () -> Unit = {},
     viewModel: DashboardViewModel = viewModel(),
 ) {
     val gatewayUiState by viewModel.gatewayUiState.collectAsState()
@@ -138,8 +141,16 @@ fun DashboardScreen(
         enabled = bundleActionInProgress || gatewayUiState.status == GatewayStatus.STARTING,
     )
 
-    var showApiKeyWarning by remember { mutableStateOf(false) }
-    var apiKeyWarningProvider by remember { mutableStateOf<String?>(null) }
+    var showDeviceTools by rememberSaveable { mutableStateOf(false) }
+    val dashboardLoading by viewModel.dashboardLoading.collectAsState()
+    val scrollState = rememberScrollState()
+    LaunchedEffect(openPairingRequestsOnLaunch) {
+        if (openPairingRequestsOnLaunch) {
+            showDeviceTools = false
+            scrollState.scrollTo(0)
+            onOpenPairingRequestsHandled()
+        }
+    }
     var showSessionLogs by remember { mutableStateOf(false) }
     var logsExpanded by rememberSaveable { mutableStateOf(false) }
 
@@ -152,35 +163,15 @@ fun DashboardScreen(
     }
 
     val requestStartGateway: () -> Unit = {
-        viewModel.getLaunchApiKeyWarning { warning ->
-            when (
-                resolveDashboardStartAction(
-                    warning = warning,
-                    shouldRequestNotificationPermission =
-                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                            ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.POST_NOTIFICATIONS,
-                            ) != PackageManager.PERMISSION_GRANTED,
-                )
-            ) {
-                is DashboardStartAction.ShowNoModelsNotice -> {
-                    viewModel.stopGatewayForMissingModelSelection()
-                }
-
-                is DashboardStartAction.ShowApiKeyWarning -> {
-                    apiKeyWarningProvider = warning.provider
-                    showApiKeyWarning = true
-                }
-
-                is DashboardStartAction.RequestNotificationPermission -> {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-
-                is DashboardStartAction.StartGateway -> {
-                    viewModel.startGateway()
-                }
-            }
+        if (
+            shouldRequestNotificationPermission(
+                Build.VERSION.SDK_INT,
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS),
+            )
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.startGateway()
         }
     }
 
@@ -199,14 +190,6 @@ fun DashboardScreen(
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = Color.Transparent,
                 ),
-                actions = {
-                    IconButton(onClick = { onNavigateToSettings(null, null) }) {
-                        Icon(
-                            Icons.Default.Settings,
-                            contentDescription = stringResource(R.string.dashboard_cd_settings),
-                        )
-                    }
-                },
             )
         },
     ) { innerPadding ->
@@ -214,7 +197,7 @@ fun DashboardScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scrollState),
         ) {
             // ── Hero Section — full bleed, colored background ──
             StatusHero(
@@ -225,7 +208,7 @@ fun DashboardScreen(
                 onStop = { viewModel.stopGateway() },
                 onRestart = { viewModel.restartGateway() },
                 onOpenDashboard = { viewModel.openDashboard(context) },
-                dashboardReady = gatewayUiState.dashboardReady,
+                dashboardReady = gatewayUiState.canOpenDashboard && !dashboardLoading,
                 actionsEnabled = gatewayUiState.actionsEnabled,
             )
 
@@ -256,12 +239,28 @@ fun DashboardScreen(
                     )
                 }
 
+                DashboardLinks(
+                    enabled = gatewayUiState.canOpenDashboard && !dashboardLoading,
+                    stopped = gatewayUiState.status == GatewayStatus.STOPPED || gatewayUiState.status == GatewayStatus.ERROR,
+                    onOpen = { viewModel.openDashboard(context, it) },
+                )
+
                 // ── Stats Row ──
                 StatsRow(
                     memoryMb = memoryUsageMb.toInt(),
                     batteryLevel = batteryLevel,
                     isCharging = isCharging,
                 )
+
+                OutlinedButton(
+                    onClick = { showDeviceTools = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.dashboard_device_tools))
+                }
 
                 if (isLogSectionUnlocked) {
                     // ── Logs ──
@@ -290,59 +289,8 @@ fun DashboardScreen(
         )
     }
 
-    if (showApiKeyWarning) {
-        val warningProviderLabel = apiKeyWarningProvider?.let { provider ->
-            when (provider) {
-                "openrouter" -> stringResource(R.string.onboarding_provider_openrouter)
-                "anthropic" -> stringResource(R.string.onboarding_provider_anthropic)
-                "openai" -> stringResource(R.string.settings_provider_openai_api)
-                "openai-codex" -> stringResource(R.string.settings_provider_openai_codex)
-                "github-copilot" -> stringResource(R.string.onboarding_provider_github_copilot)
-                "zai" -> stringResource(R.string.onboarding_provider_zai)
-                "kimi-coding" -> stringResource(R.string.onboarding_provider_kimi_coding)
-                "minimax" -> stringResource(R.string.onboarding_provider_minimax)
-                "openai-compatible" -> stringResource(R.string.onboarding_provider_openai_compatible)
-                "google" -> stringResource(R.string.onboarding_provider_google)
-                else -> provider
-            }
-        }
-        AlertDialog(
-            onDismissRequest = {
-                showApiKeyWarning = false
-                apiKeyWarningProvider = null
-            },
-            shape = RoundedCornerShape(24.dp),
-            title = { Text(stringResource(R.string.dashboard_apikey_required_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(R.string.dashboard_apikey_required_message))
-                    if (!warningProviderLabel.isNullOrBlank()) {
-                        Text(
-                            text = warningProviderLabel,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    showApiKeyWarning = false
-                    onNavigateToSettings(apiKeyWarningProvider, null)
-                    apiKeyWarningProvider = null
-                }) {
-                    Text(stringResource(R.string.dashboard_apikey_go_settings))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    showApiKeyWarning = false
-                    apiKeyWarningProvider = null
-                }) {
-                    Text(stringResource(R.string.dashboard_apikey_dismiss))
-                }
-            },
-        )
+    if (showDeviceTools) {
+        DeviceToolsSheet(onDismiss = { showDeviceTools = false }, onRestart = viewModel::restartGateway)
     }
 
     runtimeChangeGuidanceDialog?.let {
@@ -354,7 +302,7 @@ fun DashboardScreen(
             confirmButton = {
                 TextButton(onClick = {
                     viewModel.consumeRuntimeChangeGuidanceDialog()
-                    onNavigateToSettings(null, SETTINGS_SECTION_TOOLS)
+                    showDeviceTools = true
                 }) {
                     Text(stringResource(R.string.dashboard_runtime_change_required_action))
                 }
@@ -389,22 +337,42 @@ fun DashboardScreen(
     }
 }
 
-internal sealed interface DashboardStartAction {
-    data object ShowNoModelsNotice : DashboardStartAction
-    data object RequestNotificationPermission : DashboardStartAction
-    data object StartGateway : DashboardStartAction
-    data class ShowApiKeyWarning(val provider: String) : DashboardStartAction
-}
+internal fun shouldRequestNotificationPermission(sdk: Int, permission: Int): Boolean =
+    sdk >= Build.VERSION_CODES.TIRAMISU && permission != PackageManager.PERMISSION_GRANTED
 
-internal fun resolveDashboardStartAction(
-    warning: com.coderred.andclaw.data.LaunchApiKeyWarning,
-    shouldRequestNotificationPermission: Boolean,
-): DashboardStartAction {
-    return when {
-        !warning.hasSelectedModels -> DashboardStartAction.ShowNoModelsNotice
-        warning.shouldWarn -> DashboardStartAction.ShowApiKeyWarning(warning.provider)
-        shouldRequestNotificationPermission -> DashboardStartAction.RequestNotificationPermission
-        else -> DashboardStartAction.StartGateway
+@Composable
+private fun DashboardLinks(enabled: Boolean, stopped: Boolean, onOpen: (DashboardPage) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (stopped) {
+            Text(
+                text = stringResource(R.string.dashboard_web_start),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+        ) {
+            Column {
+                for (page in listOf(DashboardPage.MODELS, DashboardPage.CHANNELS)) {
+                    val models = page == DashboardPage.MODELS
+                    ListItem(
+                        headlineContent = {
+                            Text(stringResource(if (models) R.string.dashboard_accounts_models else R.string.settings_section_channels))
+                        },
+                        leadingContent = {
+                            Icon(if (models) Icons.Default.Psychology else Icons.Default.Cable, contentDescription = null)
+                        },
+                        trailingContent = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null) },
+                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                        modifier = Modifier
+                            .clickable(enabled = enabled, role = Role.Button) { onOpen(page) }
+                            .alpha(if (enabled) 1f else 0.5f),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -687,7 +655,7 @@ private fun StatusHero(
                         Icon(Icons.Default.OpenInBrowser, contentDescription = null, modifier = Modifier.size(22.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            "Dashboard",
+                            stringResource(R.string.dashboard_web),
                             style = MaterialTheme.typography.titleMedium,
                         )
                     }
@@ -751,14 +719,6 @@ private fun StatsRow(
     isCharging: Boolean,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        // Header
-        Text(
-            text = "Status",
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(bottom = 8.dp),
-        )
-
         // Stats as horizontal items inside a card
         Surface(
             shape = RoundedCornerShape(20.dp),

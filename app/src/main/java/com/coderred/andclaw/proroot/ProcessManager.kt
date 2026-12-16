@@ -54,6 +54,35 @@ internal fun githubCopilotAuthEnv(env: Map<String, String> = System.getenv()): M
         }
     }
 
+// Only resolve placeholders written by the old Android channel editor. In particular,
+// removing a bot in the web UI must not make it reappear via environment auto-discovery.
+internal fun dashboardChannelCredentials(config: JSONObject, legacy: ChannelConfig): ChannelConfig {
+    val channels = config.optJSONObject("channels")
+    val telegram = channels?.optJSONObject("telegram")
+    val discord = channels?.optJSONObject("discord")
+    return legacy.copy(
+        telegramBotToken = legacy.telegramBotToken.takeIf {
+            legacy.telegramEnabled && telegram?.optString("botToken") == "\${TELEGRAM_BOT_TOKEN}"
+        }.orEmpty(),
+        discordBotToken = legacy.discordBotToken.takeIf {
+            legacy.discordEnabled && discord?.optString("token") == "\${DISCORD_BOT_TOKEN}"
+        }.orEmpty(),
+    )
+}
+
+internal fun dashboardPairingChannels(config: JSONObject): List<String> {
+    val channels = config.optJSONObject("channels") ?: return emptyList()
+    val entries = config.optJSONObject("plugins")?.optJSONObject("entries")
+    return listOf("telegram", "discord", "whatsapp").filter { id ->
+        val channel = channels.optJSONObject(id) ?: return@filter false
+        if (!channel.optBoolean("enabled", true) ||
+            entries?.optJSONObject(id)?.optBoolean("enabled", true) == false
+        ) return@filter false
+        val accounts = channel.optJSONObject("accounts") ?: return@filter true
+        accounts.keys().asSequence().any { accounts.optJSONObject(it)?.optBoolean("enabled", true) == true }
+    }
+}
+
 internal fun providerAuthEnv(
     apiProvider: String,
     apiKey: String,
@@ -1550,7 +1579,18 @@ class ProcessManager(
                 ) {
                     put("MEMORY_SEARCH_API_KEY", launch.memorySearchApiKey)
                 }
-                val channels = launch.channelConfig
+                val file = File(rootfsDir, "root/.openclaw/openclaw.json")
+                val channels = if (file.exists()) {
+                    val config = try {
+                        JSONObject(file.readText())
+                    } catch (_: org.json.JSONException) {
+                        // Doctor can repair invalid JSON. It cannot safely resolve stale bot tokens.
+                        JSONObject()
+                    }
+                    dashboardChannelCredentials(config, launch.channelConfig)
+                } else {
+                    launch.channelConfig
+                }
                 if (channels.telegramEnabled && channels.telegramBotToken.isNotBlank()) {
                     put("TELEGRAM_BOT_TOKEN", channels.telegramBotToken)
                 }
@@ -2318,30 +2358,36 @@ class ProcessManager(
                 }
                 ensureStartupAttemptStillValid()
 
-                // config 파일 생성/갱신 (모델, 게이트웨이, 브라우저 설정)
                 attempt.commands.commitIfActive {
-                    ensureOpenClawConfig(
-                        apiProvider = apiProvider,
-                        openAiConnectionMode = openAiConnectionMode,
-                        apiKey = effectiveApiKey,
-                        selectedModel = selectedModel,
-                        selectedModels = selectedModels,
-                        primaryModelId = primaryModelId,
-                        openAiCompatibleBaseUrl = openAiCompatibleBaseUrl,
-                        ollamaBaseUrl = ollamaBaseUrl,
-                        modelReasoning = modelReasoning,
-                        modelImages = modelImages,
-                        modelContext = modelContext,
-                        modelMaxOutput = modelMaxOutput,
-                        memorySearchEnabled = memorySearchEnabled.takeIf { applyMemorySearchConfig },
-                        memorySearchProvider = normalizedMemorySearchProvider.takeIf { applyMemorySearchConfig },
-                        memorySearchApiKey = normalizedMemorySearchApiKey.takeIf { applyMemorySearchConfig },
-                    )
+                    // A pre-dashboard install can have saved choices before its very first start.
+                    // Once a config exists, even an intentionally empty selection is authoritative.
+                    val firstStart = !File(prorootManager.rootfsDir, "root/.openclaw/openclaw.json").exists()
+                    if (firstStart && (selectedModels.isNotEmpty() || selectedModel.isNotBlank())) {
+                        ensureOpenClawConfig(
+                            apiProvider = apiProvider,
+                            openAiConnectionMode = openAiConnectionMode,
+                            apiKey = effectiveApiKey,
+                            selectedModel = selectedModel,
+                            selectedModels = selectedModels,
+                            primaryModelId = primaryModelId,
+                            openAiCompatibleBaseUrl = openAiCompatibleBaseUrl,
+                            ollamaBaseUrl = ollamaBaseUrl,
+                            modelReasoning = modelReasoning,
+                            modelImages = modelImages,
+                            modelContext = modelContext,
+                            modelMaxOutput = modelMaxOutput,
+                            memorySearchEnabled = memorySearchEnabled.takeIf { applyMemorySearchConfig },
+                            memorySearchProvider = normalizedMemorySearchProvider.takeIf { applyMemorySearchConfig },
+                            memorySearchApiKey = normalizedMemorySearchApiKey.takeIf { applyMemorySearchConfig },
+                        )
+                    }
+                    val dashboard = ensureDashboardConfig()
+                    if (firstStart && (channelConfig.telegramEnabled || channelConfig.discordEnabled)) {
+                        ensureChannelConfig(channelConfig)
+                    } else {
+                        lastChannelConfig = dashboardChannelCredentials(dashboard, channelConfig)
+                    }
                 }
-                ensureStartupAttemptStillValid()
-
-                // 채널 설정 기록
-                attempt.commands.commitIfActive { ensureChannelConfig(channelConfig) }
                 ensureStartupAttemptStillValid()
 
                 attempt.commands.commitIfActive {
@@ -2421,11 +2467,11 @@ class ProcessManager(
                     }
 
                     // 채널 봇 토큰
-                    if (channelConfig.telegramEnabled && channelConfig.telegramBotToken.isNotBlank()) {
-                        put("TELEGRAM_BOT_TOKEN", channelConfig.telegramBotToken)
+                    if (lastChannelConfig.telegramBotToken.isNotBlank()) {
+                        put("TELEGRAM_BOT_TOKEN", lastChannelConfig.telegramBotToken)
                     }
-                    if (channelConfig.discordEnabled && channelConfig.discordBotToken.isNotBlank()) {
-                        put("DISCORD_BOT_TOKEN", channelConfig.discordBotToken)
+                    if (lastChannelConfig.discordBotToken.isNotBlank()) {
+                        put("DISCORD_BOT_TOKEN", lastChannelConfig.discordBotToken)
                     }
                 }
                 val env = prorootManager.buildEnvironment(extraEnv, runtimeSnapshot)
@@ -3558,43 +3604,7 @@ class ProcessManager(
                 }
             }
 
-            val wrapperPath = prorootManager.ensureChromiumWrapper(ANDROID_CHROMIUM_EXTRA_ARGS)
-            val chromePath = wrapperPath ?: prorootManager.detectChromiumExecutableProotPath()
-
-            // 브라우저 설정
-            val browserObj = json.optJSONObject("browser")
-            if (browserObj == null || !browserObj.has("defaultProfile")) {
-                json.put("browser", JSONObject().apply {
-                    put("headless", true)
-                    put("noSandbox", true)
-                    put("defaultProfile", "openclaw")
-                    if (chromePath != null) {
-                        put("executablePath", chromePath)
-                    }
-                })
-                addLog("[andClaw] Browser config added (executablePath=$chromePath)")
-                changed = true
-            } else {
-                val currentExe = browserObj.optString("executablePath", "")
-                val hasLegacyWrapperPath = currentExe.endsWith("/$LEGACY_CHROMIUM_WRAPPER_NAME")
-                if (chromePath != null && currentExe != chromePath) {
-                    browserObj.put("executablePath", chromePath)
-                    addLog("[andClaw] Browser executablePath updated: $chromePath")
-                    changed = true
-                } else if (chromePath == null && hasLegacyWrapperPath) {
-                    browserObj.remove("executablePath")
-                    addLog("[andClaw] Legacy Chromium wrapper path removed; falling back to native discovery")
-                    changed = true
-                }
-                if (chromePath != null) {
-                    val mergedExtraArgs = mergeRequiredExtraArgs(browserObj.optJSONArray("extraArgs"))
-                    if (!jsonArrayStringListEquals(browserObj.optJSONArray("extraArgs"), mergedExtraArgs)) {
-                        browserObj.put("extraArgs", JSONArray(mergedExtraArgs))
-                        addLog("[andClaw] Browser extraArgs updated for Android Chromium")
-                        changed = true
-                    }
-                }
-            }
+            if (ensureAndroidBrowserConfig(json)) changed = true
 
             val shouldUpdatePrimary = currentModel.isBlank() || currentModel != targetModel
             val shouldUpdateModels = currentModelKeys.toSet() != resolvedModelKeys.toSet()
@@ -3733,68 +3743,7 @@ class ProcessManager(
                 openAiConnectionMode = openAiConnectionMode,
             )
 
-                // gateway 설정 (mode 및 controlUi.allowedOrigins)
-                val gateway = json.optJSONObject("gateway") ?: JSONObject().also { json.put("gateway", it) }
-                if (ensureGatewayAuthConfig(json)) {
-                    changed = true
-                }
-
-            // gateway.mode 설정 (필수 - 미설정 시 게이트웨이 시작 불가)
-            if (!gateway.has("mode")) {
-                gateway.put("mode", "local")
-                changed = true
-            }
-
-            // gateway.controlUi 설정 (앱 내 WebSocket 연결 허용)
-            val controlUi = gateway.optJSONObject("controlUi") ?: JSONObject().also { gateway.put("controlUi", it) }
-            if (!controlUi.has("allowedOrigins")) {
-                controlUi.put("allowedOrigins", org.json.JSONArray().apply { put("*") })
-                changed = true
-            }
-
-            if (ensureAndroidOpenClawExecutionPolicy(json)) {
-                changed = true
-            }
-
-            if (ensureManagedOpenClawPluginPolicy(json)) {
-                changed = true
-            }
-
-            // 현재 번들에 없는 플러그인 엔트리 정리 (게이트웨이 부팅 실패 방지)
-            val plugins = json.optJSONObject("plugins")
-            val entries = plugins?.optJSONObject("entries")
-            if (entries != null) {
-                if (entries.has("codex-cli")) {
-                    entries.remove("codex-cli")
-                    changed = true
-                }
-                if (entries.has("openai-codex")) {
-                    entries.remove("openai-codex")
-                    changed = true
-                }
-            }
-
-            // plugins.load.paths에 존재하지 않는 경로 제거 (4.1 extensions→dist/extensions 이관 대응)
-            val load = plugins?.optJSONObject("load")
-            val loadPaths = load?.optJSONArray("paths")
-            if (loadPaths != null && loadPaths.length() > 0) {
-                val validPaths = org.json.JSONArray()
-                for (i in 0 until loadPaths.length()) {
-                    val p = loadPaths.optString(i, "")
-                    if (p.isNotBlank() && File(prorootManager.rootfsDir, p.removePrefix("/")).exists()) {
-                        validPaths.put(p)
-                    }
-                }
-                if (validPaths.length() != loadPaths.length()) {
-                    if (validPaths.length() == 0) {
-                        load.remove("paths")
-                        if (load.length() == 0) plugins?.remove("load")
-                    } else {
-                        load.put("paths", validPaths)
-                    }
-                    changed = true
-                }
-            }
+                if (ensureGatewayRuntimeConfig(json, forceEnableCodex = true)) changed = true
 
                 if (changed) {
                     val updatedConfig = json.toString(2)
@@ -3804,6 +3753,142 @@ class ProcessManager(
                 addLog("[andClaw] Config update failed: ${e.message}")
             }
         }
+    }
+
+    // The web dashboard owns provider, model, agent, memory and channel choices. Starting
+    // Android must not replay the last native selections over a saved or cleared web value.
+    internal fun ensureDashboardConfig(): JSONObject = synchronized(openClawConfigLock) {
+        ensureOpenClawDirectoryPermissions()
+        val file = File(prorootManager.rootfsDir, "root/.openclaw/openclaw.json")
+        val json = if (file.exists()) JSONObject(file.readText()) else JSONObject()
+        val original = json.toString()
+        sanitizeKnownIncompatibleConfigKeys(json)
+        ensureAndroidBrowserConfig(json)
+        ensureGatewayRuntimeConfig(json, forceEnableCodex = false)
+        if (json.toString() != original) {
+            val atomic = android.util.AtomicFile(file)
+            val stream = atomic.startWrite()
+            try {
+                stream.write(json.toString(2).toByteArray())
+                atomic.finishWrite(stream)
+            } catch (error: Throwable) {
+                atomic.failWrite(stream)
+                throw error
+            }
+        }
+        json
+    }
+
+    private fun ensureAndroidBrowserConfig(json: JSONObject): Boolean {
+        var changed = false
+        val wrapperPath = prorootManager.ensureChromiumWrapper(ANDROID_CHROMIUM_EXTRA_ARGS)
+        val chromePath = wrapperPath ?: prorootManager.detectChromiumExecutableProotPath()
+
+        // 브라우저 설정
+        val browserObj = json.optJSONObject("browser")
+        if (browserObj == null) {
+            json.put("browser", JSONObject().apply {
+                put("headless", true)
+                put("noSandbox", true)
+                put("defaultProfile", "openclaw")
+                if (chromePath != null) {
+                    put("executablePath", chromePath)
+                }
+            })
+            addLog("[andClaw] Browser config added (executablePath=$chromePath)")
+            changed = true
+        } else {
+            if (!browserObj.has("defaultProfile")) {
+                browserObj.put("defaultProfile", "openclaw")
+                changed = true
+            }
+            val currentExe = browserObj.optString("executablePath", "")
+            val hasLegacyWrapperPath = currentExe.endsWith("/$LEGACY_CHROMIUM_WRAPPER_NAME")
+            if (chromePath != null && currentExe != chromePath) {
+                browserObj.put("executablePath", chromePath)
+                addLog("[andClaw] Browser executablePath updated: $chromePath")
+                changed = true
+            } else if (chromePath == null && hasLegacyWrapperPath) {
+                browserObj.remove("executablePath")
+                addLog("[andClaw] Legacy Chromium wrapper path removed; falling back to native discovery")
+                changed = true
+            }
+            if (chromePath != null) {
+                val mergedExtraArgs = mergeRequiredExtraArgs(browserObj.optJSONArray("extraArgs"))
+                if (!jsonArrayStringListEquals(browserObj.optJSONArray("extraArgs"), mergedExtraArgs)) {
+                    browserObj.put("extraArgs", JSONArray(mergedExtraArgs))
+                    addLog("[andClaw] Browser extraArgs updated for Android Chromium")
+                    changed = true
+                }
+            }
+        }
+        return changed
+    }
+
+    private fun ensureGatewayRuntimeConfig(json: JSONObject, forceEnableCodex: Boolean): Boolean {
+        var changed = ensureGatewayAuthConfig(json)
+        val gateway = json.getJSONObject("gateway")
+        // gateway.mode 설정 (필수 - 미설정 시 게이트웨이 시작 불가)
+        if (!gateway.has("mode")) {
+            gateway.put("mode", "local")
+            changed = true
+        }
+
+        // gateway.controlUi 설정 (앱 내 WebSocket 연결 허용)
+        val controlUi = gateway.optJSONObject("controlUi") ?: JSONObject().also { gateway.put("controlUi", it) }
+        if (!controlUi.has("allowedOrigins")) {
+            controlUi.put("allowedOrigins", org.json.JSONArray().apply { put("*") })
+            changed = true
+        }
+
+        if (ensureAndroidOpenClawExecutionPolicy(json)) {
+            changed = true
+        }
+
+        if (ensureCodexAppServerRuntimePolicy(json, forceEnableCodex)) {
+            changed = true
+        }
+
+        if (ensureManagedOpenClawPluginPolicy(json)) {
+            changed = true
+        }
+
+        // 현재 번들에 없는 플러그인 엔트리 정리 (게이트웨이 부팅 실패 방지)
+        val plugins = json.optJSONObject("plugins")
+        val entries = plugins?.optJSONObject("entries")
+        if (entries != null) {
+            if (entries.has("codex-cli")) {
+                entries.remove("codex-cli")
+                changed = true
+            }
+            if (entries.has("openai-codex")) {
+                entries.remove("openai-codex")
+                changed = true
+            }
+        }
+
+        // plugins.load.paths에 존재하지 않는 경로 제거 (4.1 extensions→dist/extensions 이관 대응)
+        val load = plugins?.optJSONObject("load")
+        val loadPaths = load?.optJSONArray("paths")
+        if (loadPaths != null && loadPaths.length() > 0) {
+            val validPaths = org.json.JSONArray()
+            for (i in 0 until loadPaths.length()) {
+                val p = loadPaths.optString(i, "")
+                if (p.isNotBlank() && File(prorootManager.rootfsDir, p.removePrefix("/")).exists()) {
+                    validPaths.put(p)
+                }
+            }
+            if (validPaths.length() != loadPaths.length()) {
+                if (validPaths.length() == 0) {
+                    load.remove("paths")
+                    if (load.length() == 0) plugins?.remove("load")
+                } else {
+                    load.put("paths", validPaths)
+                }
+                changed = true
+            }
+        }
+        return changed
     }
 
     private val privateOpenClawDirectories by lazy {
@@ -4018,15 +4103,6 @@ class ProcessManager(
             addLog("[andClaw] Removed retired Memory Search auto provider")
         }
 
-
-        val channels = root.optJSONObject("channels")
-        val whatsapp = channels?.optJSONObject("whatsapp")
-        if (whatsapp != null && whatsapp.has("enabled")) {
-            whatsapp.remove("enabled")
-            changed = true
-            addLog("[andClaw] Removed incompatible config key: channels.whatsapp.enabled")
-        }
-
         val controlUi = root.optJSONObject("gateway")?.optJSONObject("controlUi")
         listOf("allowInsecureAuth", "dangerouslyDisableDeviceAuth").forEach { key ->
             if (controlUi?.has(key) == true) {
@@ -4193,8 +4269,6 @@ class ProcessManager(
             }
         }
 
-        changed = ensureCodexAppServerRuntimePolicy(json) || changed
-
         return changed
     }
 
@@ -4206,7 +4280,7 @@ class ProcessManager(
         return true
     }
 
-    private fun ensureCodexAppServerRuntimePolicy(json: JSONObject): Boolean {
+    private fun ensureCodexAppServerRuntimePolicy(json: JSONObject, forceEnableCodex: Boolean): Boolean {
         var changed = false
         val plugins = json.optJSONObject("plugins") ?: JSONObject().also {
             json.put("plugins", it)
@@ -4220,7 +4294,7 @@ class ProcessManager(
             entries.put("codex", it)
             changed = true
         }
-        if (codex.optBoolean("enabled", false) != true) {
+        if (!codex.has("enabled") || (forceEnableCodex && !codex.optBoolean("enabled"))) {
             codex.put("enabled", true)
             changed = true
         }
@@ -5313,6 +5387,11 @@ class ProcessManager(
         }
     }
 
+    private fun startupCommandTimeoutMs(runtime: ExecutionRuntime): Long? = when (runtime) {
+        ExecutionRuntime.PROOT -> null
+        ExecutionRuntime.PROROOT -> GATEWAY_STARTUP_PHASE_TIMEOUT_MS
+    }
+
     private fun runOpenClawLegacyOAuthSidecarMigrationPreflight(
         runtime: ExecutionRuntime,
         maintenanceEnv: Map<String, String>,
@@ -5340,7 +5419,7 @@ class ProcessManager(
             val result = prorootManager.executeWithResult(
                 command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
                     "${ProrootManager.OPENCLAW_NODE_BIN} '/root/${script.name}' 2>&1",
-                timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
+                timeoutMs = startupCommandTimeoutMs(runtime),
                 extraEnv = preflightEnv,
                 captureViaTempFile = true,
                 runtime = runtime,
@@ -5390,7 +5469,7 @@ class ProcessManager(
             "$OPENCLAW_EXEC_APPROVALS_MIGRATION_SCRIPT_GUEST_PATH 2>&1"
         val result = prorootManager.executeWithResult(
             command = command,
-            timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
+            timeoutMs = startupCommandTimeoutMs(runtime),
             extraEnv = maintenanceEnv,
             captureViaTempFile = true,
             runtime = runtime,
@@ -5432,7 +5511,7 @@ class ProcessManager(
             "$OPENCLAW_TRANSCRIPT_ARCHIVE_RECOVERY_SCRIPT_GUEST_PATH 2>&1"
         val result = prorootManager.executeWithResult(
             command = command,
-            timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
+            timeoutMs = startupCommandTimeoutMs(runtime),
             extraEnv = maintenanceEnv,
             captureViaTempFile = true,
             runtime = runtime,
@@ -5516,7 +5595,7 @@ class ProcessManager(
             val result = prorootManager.executeWithResult(
                 command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
                     "${ProrootManager.OPENCLAW_NODE_BIN} '/root/${script.name}' 2>&1",
-                timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
+                timeoutMs = startupCommandTimeoutMs(runtime),
                 extraEnv = buildOpenClawStartupMaintenanceEnv(),
                 captureViaTempFile = true,
                 runtime = runtime,
@@ -5636,7 +5715,7 @@ class ProcessManager(
         val result = batchEnd.use {
             prorootManager.executeWithResult(
                 command = command,
-                timeoutMs = GATEWAY_STARTUP_PHASE_TIMEOUT_MS,
+                timeoutMs = startupCommandTimeoutMs(runtime),
                 extraEnv = if (batch) maintenanceEnv + ("PROROOT_STARTUP_INODE_BATCH" to "1") else maintenanceEnv,
                 captureViaTempFile = true,
                 runtime = runtime,
@@ -6248,15 +6327,22 @@ class ProcessManager(
      * 활성화된 채널의 대기 중인 pairing 요청 목록을 조회한다.
      * 현재 엔진의 SQLite를 읽기 전용으로 조회한다. JSON은 아직 이전하지 않은 엔진에서만 사용한다.
      */
-    suspend fun listPairingRequests(channelConfig: ChannelConfig): List<PairingRequest> {
+    private suspend fun listPairingRequests(): List<PairingRequest> {
         if (!isRunning) return emptyList()
         return withContext(Dispatchers.IO) {
             val database = OpenClawChannelPairing.database(prorootManager.rootfsDir)
-            val channels = buildList {
-                if (channelConfig.telegramEnabled && channelConfig.telegramBotToken.isNotBlank()) add("telegram")
-                if (channelConfig.discordEnabled && channelConfig.discordBotToken.isNotBlank()) add("discord")
-                if (channelConfig.whatsappEnabled) add("whatsapp")
+            // A channel may be paired or enabled in the web UI while this process is running.
+            val file = File(prorootManager.rootfsDir, "root/.openclaw/openclaw.json")
+            val channels = try {
+                dashboardPairingChannels(JSONObject(file.readText()))
+            } catch (_: java.io.IOException) {
+                Log.w("ProcessManager", "Cannot read the channel configuration for pairing")
+                return@withContext emptyList()
+            } catch (_: org.json.JSONException) {
+                Log.w("ProcessManager", "Cannot parse the channel configuration for pairing")
+                return@withContext emptyList()
             }
+            if (channels.isEmpty()) return@withContext emptyList()
             OpenClawChannelPairing.list(database, channels)?.let { return@withContext it }
             val results = mutableListOf<PairingRequest>()
             for (channel in channels) {
@@ -6378,8 +6464,6 @@ class ProcessManager(
     private fun startPairingObserver() {
         if (pairingFileObserver != null) return
         val owner = scope ?: return
-        val config = lastChannelConfig
-        if (!config.telegramEnabled && !config.discordEnabled && !config.whatsappEnabled) return
         val database = OpenClawChannelPairing.database(prorootManager.rootfsDir)
         val canonical = try {
             OpenClawChannelPairing.usesDatabase(database)
@@ -6394,7 +6478,7 @@ class ProcessManager(
         pairingRefreshJob = owner.launch {
             for (signal in updates) {
                 try {
-                    _pairingRequests.value = listPairingRequests(lastChannelConfig)
+                    _pairingRequests.value = listPairingRequests()
                 } catch (e: android.database.sqlite.SQLiteException) {
                     Log.w("ProcessManager", "Cannot read pending channel pairing requests", e)
                 }

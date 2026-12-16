@@ -53,13 +53,12 @@ internal object OpenClawAgentLeaseRecovery {
         sampleBootUpperBoundTicks: () -> Long? = ::readBootUpperBoundTicks,
     ): Int {
         val databaseFile = File(rootfsDir.canonicalFile, OPENCLAW_STATE_SQLITE_PATH)
-        if (!databaseFile.isFile) return 0
+        if (!databaseFile.isFile || databaseFile != databaseFile.canonicalFile) return 0
 
         SQLiteDatabase.openDatabase(databaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { database ->
             database.beginTransaction()
             try {
                 val gatewayLease = if (foreignPrivateOwner != null &&
-                    databaseFile.absoluteFile == databaseFile.canonicalFile &&
                     hasLeaseTable(database, GATEWAY_LEASE_TABLE)
                 ) {
                     readGatewayLease(database)?.takeIf {

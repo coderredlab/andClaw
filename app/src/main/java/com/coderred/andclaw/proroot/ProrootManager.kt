@@ -26,6 +26,28 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONException
 import org.json.JSONObject
 
+// The inode worker returns UID_PROOF_BUSY before it can change the batch.
+// Retry the complete proof outside launch admission, never the Doctor command.
+internal fun runNativeHardlinkBatch(
+    operation: String,
+    wait: (Long) -> Unit = { Thread.sleep(it) },
+    attempt: (ByteArray) -> Int,
+) {
+    val uidProofBusy = 75
+    val diagnostic = ByteArray(NativeInodeWorkerDiagnostic.BUFFER_BYTES)
+    for (index in 0..2) {
+        diagnostic.fill(0)
+        val status = attempt(diagnostic)
+        if (status == 0) return
+        val detail = NativeInodeWorkerDiagnostic.describe(status, diagnostic)
+        if (status != uidProofBusy || index == 2) {
+            throw StartupCommandTerminationException("Native hardlink batch $operation was refused ($detail).")
+        }
+        Log.i("ProrootManager", "Retrying native hardlink batch $operation writer proof ($detail).")
+        wait(100L * (index + 1))
+    }
+}
+
 /**
  * proroot 바이너리, rootfs, Node.js 경로를 관리하고
  * proroot 명령어를 구성하는 핵심 매니저.
@@ -164,19 +186,19 @@ class ProrootManager(
     internal fun nativeHardlinkCompatibleRuntime(runtime: ExecutionRuntime): ExecutionRuntime =
         if (runtime == ExecutionRuntime.PROOT && hasNativeInodeV4()) ExecutionRuntime.PROROOT else runtime
 
-    internal fun setNativeHardlinkBatch(runtime: ExecutionRuntime, begin: Boolean): Unit =
-        NativeLaunchAdmission.withAdmission(context.filesDir) {
-            if (nativeHardlinkOption(runtime) != INODE_V4_OPTION) return@withAdmission
-            requireExclusiveAppUid()
-            val operation = if (begin) "begin" else "end"
-            val root = nativeMetadataRootPath
-            val status = NativeLaunchAdmission.runWorker(
-                context.filesDir, prorootBinaryPath, NativeStartupBridge.INODE_FORMAT_BATCH, listOf(root, operation),
-            )
-            if (status != 0) {
-                throw StartupCommandTerminationException("Native hardlink batch $operation was refused (status=$status).")
+    internal fun setNativeHardlinkBatch(runtime: ExecutionRuntime, begin: Boolean) {
+        val operation = if (begin) "begin" else "end"
+        runNativeHardlinkBatch(operation) { diagnostic ->
+            NativeLaunchAdmission.withAdmission(context.filesDir) {
+                if (nativeHardlinkOption(runtime) != INODE_V4_OPTION) return@withAdmission 0
+                requireExclusiveAppUid()
+                NativeLaunchAdmission.runWorker(
+                    context.filesDir, prorootBinaryPath, NativeStartupBridge.INODE_FORMAT_BATCH,
+                    listOf(nativeMetadataRootPath, operation), diagnostic,
+                )
             }
         }
+    }
 
     internal fun recoverGatewayProcess(pid: Int): GatewayProcessOwnership? =
         GatewayProcessOwnership.recover(pid, context.filesDir)
@@ -1267,10 +1289,11 @@ class ProrootManager(
 
     /**
      * proroot 안에서 명령을 실행하고 종료코드/출력을 반환한다.
+     * timeoutMs가 null이면 실행 기한 없이 기다린다. 취소와 완료 후 정리 기한은 유지한다.
      */
     fun executeWithResult(
         command: String,
-        timeoutMs: Long = 300_000,
+        timeoutMs: Long? = 300_000,
         extraEnv: Map<String, String> = emptyMap(),
         wrapInHostShell: Boolean = false,
         captureViaTempFile: Boolean = false,
@@ -1341,9 +1364,14 @@ class ProrootManager(
             var completionObservedAtNanos: Long? = null
             val finished = try {
                 if (startupLifetime == null) {
-                    process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                    if (timeoutMs == null) {
+                        process.waitFor()
+                        true
+                    } else {
+                        process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                    }
                 } else {
-                    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+                    val deadline = timeoutMs?.let { System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(it) }
                     var exited = false
                     while (!exited) {
                         startupLifetime.ensureActive()
@@ -1355,16 +1383,14 @@ class ProrootManager(
                                 "Observed supervised command completion output; allowing cleanup grace.",
                             )
                         }
-                        val completionDeadline = completionObservedAtNanos?.let {
-                            it + TimeUnit.MILLISECONDS.toNanos(successfulOutputGraceMs)
+                        var waitNanos = TimeUnit.MILLISECONDS.toNanos(100)
+                        if (deadline != null) waitNanos = minOf(waitNanos, deadline - now)
+                        if (completionObservedAtNanos != null) {
+                            val grace = TimeUnit.MILLISECONDS.toNanos(successfulOutputGraceMs)
+                            waitNanos = minOf(waitNanos, grace - (now - completionObservedAtNanos))
                         }
-                        val waitDeadline = completionDeadline?.let { minOf(deadline, it) } ?: deadline
-                        val remaining = waitDeadline - now
-                        if (remaining <= 0) break
-                        exited = process.waitFor(
-                            minOf(remaining, TimeUnit.MILLISECONDS.toNanos(100)),
-                            TimeUnit.NANOSECONDS,
-                        )
+                        if (waitNanos <= 0) break
+                        exited = process.waitFor(waitNanos, TimeUnit.NANOSECONDS)
                     }
                     exited
                 }
