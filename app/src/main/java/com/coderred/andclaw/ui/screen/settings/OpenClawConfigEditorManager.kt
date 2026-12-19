@@ -140,9 +140,13 @@ class OpenClawConfigEditorManager(
                 return@forEach
             }
 
-            val fileCount = countFilesWithoutFollowingSymlinks(targetPath)
-            val deleted = runCatching { deleteTreeWithoutFollowingSymlinks(targetPath) }
-                .getOrDefault(false)
+            var fileCount = 0
+            val deleted = try {
+                fileCount = countFilesWithoutFollowingSymlinks(targetPath)
+                deleteTreeWithoutFollowingSymlinks(targetPath)
+            } catch (_: IOException) {
+                false
+            }
 
             if (deleted && !Files.exists(targetPath)) {
                 removed += name

@@ -46,7 +46,6 @@ import com.coderred.andclaw.data.transfer.TransferRestoreRequest
 import com.coderred.andclaw.data.transfer.TransferVersionExpectation
 import com.coderred.andclaw.data.hasGitHubCopilotEnvAuth
 import com.coderred.andclaw.data.hasOpenClawModelsStatusAuth
-import com.coderred.andclaw.data.hasOpenClawSecretRef
 import com.coderred.andclaw.proroot.BundleUpdateOutcome
 import com.coderred.andclaw.proroot.ExecutionRuntime
 import com.coderred.andclaw.proroot.GatewayWsClient
@@ -3852,30 +3851,7 @@ class SettingsViewModel(
 
     private fun detectGitHubCopilotAuth(): Boolean {
         if (hasGitHubCopilotEnvAuth()) return true
-        return try {
-            val openClawAuthFile = File(prorootManager.rootfsDir, "root/.openclaw/agents/main/agent/auth-profiles.json")
-            if (openClawAuthFile.exists()) {
-                val hasStoredProfile = runCatching {
-                    val root = JSONObject(openClawAuthFile.readText())
-                    val profiles = root.optJSONObject("profiles") ?: return@runCatching false
-                    val keys = profiles.keys()
-                    while (keys.hasNext()) {
-                        val profileId = keys.next()
-                        val profile = profiles.optJSONObject(profileId) ?: continue
-                        if (profile.optString("provider").trim().lowercase() != "github-copilot") continue
-                        val token = profile.optString("token").trim()
-                        val tokenRef = hasOpenClawSecretRef(profile, "tokenRef")
-                        if (token.isNotBlank() || tokenRef) return@runCatching true
-                    }
-                    false
-                }.getOrElse { false }
-                if (hasStoredProfile) return true
-            }
-
-            false
-        } catch (_: Exception) {
-            false
-        }
+        return OpenClawAuthProfileStore.hasGitHubCopilotProfile(prorootManager.rootfsDir)
     }
 
     private fun detectCodexAuth(): Boolean {

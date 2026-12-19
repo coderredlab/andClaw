@@ -296,6 +296,8 @@ object OpenClawModelCatalogReader {
     }
 
     fun loadOpenRouterModelIds(rootfsDir: File?): Set<String> {
+        val bundled = loadFromBundledCatalog("openrouter")
+        if (bundled.isNotEmpty()) return bundled.mapTo(mutableSetOf()) { it.id }
         val legacyContent = readLegacyModelsContent(rootfsDir) ?: return emptySet()
         return extractProviderModelIds(legacyContent, "openrouter")
             .filter { it.contains("/") || it == "auto" }

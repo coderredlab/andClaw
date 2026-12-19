@@ -1,7 +1,8 @@
 package com.coderred.andclaw.proroot
 
-import android.content.ContentValues
-import android.database.sqlite.SQLiteDatabase
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.execSQL
+import com.coderred.andclaw.data.hasOpenClawSecretRef
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
@@ -171,36 +172,28 @@ internal object OpenClawAuthProfileStore {
 
     private fun resolveAuthStorage(rootfsDir: File): AuthSqliteStorage {
         val shared = sharedAuthStorage(rootfsDir)
-        if (!shared.file.isFile) return legacyAuthStorage(rootfsDir)
-        val ownsSharedAuth = runCatching {
-            SQLiteDatabase.openDatabase(
-                shared.file.path,
-                null,
-                SQLiteDatabase.OPEN_READONLY,
-            ).use { database ->
-                database.rawQuery(
-                    "SELECT value_json FROM config_machine_state WHERE state_key = ?",
-                    arrayOf(SHARED_OWNERSHIP_ROW_KEY),
-                ).use { cursor ->
-                    cursor.moveToFirst() &&
-                        JSONObject(cursor.getString(0)).optString("location") == "state-db"
-                }
+        if (OpenClawSqlite.isMissing(shared.file)) return legacyAuthStorage(rootfsDir)
+        // A legacy schema may lack ownership, but a failed read is not permission to create
+        // a second credential store or overwrite the JSON mirror.
+        val ownsSharedAuth = OpenClawSqlite.read(shared.file) { database ->
+            if (!database.hasTable(shared.store.table)) return@read false
+            database.prepare("SELECT value_json FROM config_machine_state WHERE state_key = ?").use {
+                it.bindText(1, SHARED_OWNERSHIP_ROW_KEY)
+                it.step() && JSONObject(it.getText(0)).optString("location") == "state-db"
             }
-        }.getOrDefault(false)
+        }
         return if (ownsSharedAuth) shared else legacyAuthStorage(rootfsDir)
     }
 
-    private fun prepareAuthStorage(database: SQLiteDatabase, storage: AuthSqliteStorage) {
+    private inline fun <T> AuthSqliteStorage.write(block: (SQLiteConnection) -> T): T =
+        if (shared) OpenClawSqlite.write(file, block) else OpenClawSqlite.initializeAgent(file, block)
+
+    private fun prepareAuthStorage(database: SQLiteConnection, storage: AuthSqliteStorage) {
         if (!storage.shared) {
             ensureAgentSchema(database)
             return
         }
-        check(
-            database.rawQuery(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                arrayOf(storage.store.table),
-            ).use { it.moveToFirst() },
-        ) {
+        check(database.hasTable(storage.store.table)) {
             "OpenClaw shared auth state table is missing."
         }
     }
@@ -211,7 +204,7 @@ internal object OpenClawAuthProfileStore {
         }
     }
 
-    /** Reads each persistence source before any merge so profile-id collisions remain observable. */
+    /** Keep legacy sources separate until migration, but never import a retired mirror. */
     fun readRawSnapshot(rootfsDir: File, preferenceApiKey: String? = null): RawAuthSnapshot {
         return withOperationLock { readRawSnapshotUnlocked(rootfsDir, preferenceApiKey) }
     }
@@ -288,7 +281,7 @@ internal object OpenClawAuthProfileStore {
                 } else {
                     writeJsonStoreAtomically(
                         rootfsDir,
-                        buildJsonMirror(reconciledStore, reconciledState),
+                        buildJsonMirror(reconciledStore, reconciledState).toString(2).toByteArray(StandardCharsets.UTF_8),
                         MigrationHooks(),
                     )
                 }
@@ -312,15 +305,14 @@ internal object OpenClawAuthProfileStore {
         val authoredConfig = parsed.toString()
         // Includes may still select an alias outside the configuration we can inspect here.
         if (authoredConfig.contains("\"\$include\"")) return false
-        val receipt = SQLiteDatabase.openDatabase(shared.file.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-            val hasReceipts = db.rawQuery(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_sources'", null,
-            ).use { it.moveToFirst() }
-            if (!hasReceipts) return false
-            db.rawQuery(
+        val receipt = OpenClawSqlite.read(shared.file) { db ->
+            if (!db.hasTable("migration_sources")) return false
+            db.prepare(
                 "SELECT report_json FROM migration_sources WHERE source_key=? AND status='completed'",
-                arrayOf(AUTH_ALIAS_RECEIPT_KEY),
-            ).use { if (it.moveToFirst()) JSONObject(it.getString(0)) else return false }
+            ).use {
+                it.bindText(1, AUTH_ALIAS_RECEIPT_KEY)
+                if (it.step()) JSONObject(it.getText(0)) else return false
+            }
         }
         if (receipt.optString("format") != AUTH_ALIAS_RECEIPT_KEY) return false
         val mappings = receipt.optJSONArray("mappings") ?: return false
@@ -423,21 +415,18 @@ internal object OpenClawAuthProfileStore {
         row: AuthSqliteRowSpec,
     ): StoredAuthRow? {
         if (!storage.file.isFile) return null
-        return SQLiteDatabase.openDatabase(
-            storage.file.path,
-            null,
-            SQLiteDatabase.OPEN_READONLY,
-        ).use { database ->
-            database.rawQuery(
+        return OpenClawSqlite.read(storage.file) { database ->
+            if (!database.hasTable(row.table)) return@read null
+            database.prepare(
                 """
                 SELECT ${row.jsonColumn}, ${storage.timestampColumn}
                 FROM ${row.table}
                 WHERE ${row.keyColumn} = ?
                 """.trimIndent(),
-                arrayOf(row.rowKey),
             ).use { cursor ->
-                if (!cursor.moveToFirst()) return null
-                val rawJson = cursor.getString(0)
+                cursor.bindText(1, row.rowKey)
+                if (!cursor.step()) return null
+                val rawJson = cursor.getText(0)
                 StoredAuthRow(
                     rawJson = rawJson,
                     payload = JSONObject(rawJson),
@@ -454,19 +443,10 @@ internal object OpenClawAuthProfileStore {
         timestamp: Long,
     ) {
         if (store == null && state == null) return
-        SQLiteDatabase.openDatabase(
-            storage.file.path,
-            null,
-            SQLiteDatabase.OPEN_READWRITE,
-        ).use { database ->
-            database.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
-            database.beginTransaction()
-            try {
+        OpenClawSqlite.write(storage.file) { database ->
+            database.writeTransaction {
                 if (store != null) upsertJsonRow(database, storage, storage.store, store, timestamp)
                 if (state != null) upsertJsonRow(database, storage, storage.state, state, timestamp)
-                database.setTransactionSuccessful()
-            } finally {
-                database.endTransaction()
             }
         }
     }
@@ -477,7 +457,7 @@ internal object OpenClawAuthProfileStore {
     ): RawAuthSnapshot {
         val storage = resolveAuthStorage(rootfsDir)
         return RawAuthSnapshot(
-            jsonStore = readJsonStore(rootfsDir)?.deepCopy(),
+            jsonStore = if (storage.shared) null else readJsonStore(rootfsDir),
             sqliteStore = readSqliteRow(storage, storage.store)?.deepCopy(),
             sqliteState = readSqliteRow(storage, storage.state)?.deepCopy(),
             preferenceApiKey = preferenceApiKey?.trim()?.takeIf { it.isNotEmpty() },
@@ -486,12 +466,12 @@ internal object OpenClawAuthProfileStore {
 
     private fun readRawSnapshotInTransaction(
         rootfsDir: File,
-        db: SQLiteDatabase,
+        db: SQLiteConnection,
         storage: AuthSqliteStorage,
         preferenceApiKey: String?,
     ): RawAuthSnapshot {
         return RawAuthSnapshot(
-            jsonStore = readJsonStore(rootfsDir)?.deepCopy(),
+            jsonStore = if (storage.shared) null else readJsonStore(rootfsDir),
             sqliteStore = readSqliteRow(db, storage, storage.store)?.deepCopy(),
             sqliteState = readSqliteRow(db, storage, storage.state)?.deepCopy(),
             preferenceApiKey = preferenceApiKey?.trim()?.takeIf { it.isNotEmpty() },
@@ -504,51 +484,45 @@ internal object OpenClawAuthProfileStore {
         hooks: MigrationHooks,
         mutation: (RawAuthSnapshot) -> CanonicalMutation<T>,
     ): T {
+        return mutateAuthStore(rootfsDir, preferenceApiKey) { db, storage, currentSnapshot, mirrorPersisted ->
+            val operation = mutation(currentSnapshot)
+            val changed = operation.payload?.let { payload ->
+                verifyNoLegacyActiveReferences(payload.store, payload.state)
+                persistAuthPayloadInTransaction(
+                    rootfsDir, db, storage, currentSnapshot, payload.store, payload.state, mirrorPersisted, hooks,
+                )
+            } ?: false
+            operation.result(changed)
+        }
+    }
+
+    private fun <T> mutateAuthStore(
+        rootfsDir: File,
+        preferenceApiKey: String? = null,
+        mutation: (SQLiteConnection, AuthSqliteStorage, RawAuthSnapshot, (ByteArray?) -> Unit) -> T,
+    ): T {
         val storage = resolveAuthStorage(rootfsDir)
-        val databaseFile = storage.file
-        databaseFile.parentFile?.mkdirs()
-        SQLiteDatabase.openOrCreateDatabase(databaseFile, null).use { db ->
-            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
-            db.execSQL("PRAGMA synchronous = NORMAL")
-            db.beginTransaction()
-            var snapshot: RawAuthSnapshot? = null
+        return storage.write { db ->
+            var originalJson: ByteArray? = null
             var mirrorPersisted = false
             try {
-                prepareAuthStorage(db, storage)
-                val currentSnapshot = readRawSnapshotInTransaction(
-                    rootfsDir,
-                    db,
-                    storage,
-                    preferenceApiKey,
-                )
-                snapshot = currentSnapshot
-                val operation = mutation(currentSnapshot)
-                val changed = operation.payload?.let { payload ->
-                    val persisted = persistCanonicalPayloadInTransaction(
-                        rootfsDir = rootfsDir,
-                        db = db,
-                        storage = storage,
-                        snapshot = currentSnapshot,
-                        payload = payload,
-                        hooks = hooks,
-                    )
-                    mirrorPersisted = true
-                    persisted
-                } ?: false
-                val result = operation.result(changed)
-                db.setTransactionSuccessful()
-                return result
+                db.writeTransaction {
+                    prepareAuthStorage(db, storage)
+                    val before = readRawSnapshotInTransaction(rootfsDir, db, storage, preferenceApiKey)
+                    mutation(db, storage, before) { bytes ->
+                        originalJson = bytes
+                        mirrorPersisted = true
+                    }
+                }
             } catch (failure: Throwable) {
                 if (mirrorPersisted) {
                     try {
-                        restoreJsonSnapshot(rootfsDir, snapshot?.jsonStore)
+                        restoreJsonSnapshot(rootfsDir, originalJson)
                     } catch (rollbackFailure: Throwable) {
                         failure.addSuppressed(rollbackFailure)
                     }
                 }
                 throw failure
-            } finally {
-                db.endTransaction()
             }
         }
     }
@@ -559,20 +533,12 @@ internal object OpenClawAuthProfileStore {
         read: (RawAuthSnapshot) -> T,
     ): T {
         val storage = resolveAuthStorage(rootfsDir)
-        val databaseFile = storage.file
-        databaseFile.parentFile?.mkdirs()
-        SQLiteDatabase.openOrCreateDatabase(databaseFile, null).use { db ->
-            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
-            db.beginTransaction()
-            try {
+        return storage.write { db ->
+            db.writeTransaction {
                 prepareAuthStorage(db, storage)
-                val result = read(
+                read(
                     readRawSnapshotInTransaction(rootfsDir, db, storage, preferenceApiKey),
                 )
-                db.setTransactionSuccessful()
-                return result
-            } finally {
-                db.endTransaction()
             }
         }
     }
@@ -582,55 +548,21 @@ internal object OpenClawAuthProfileStore {
         hooks: MigrationHooks,
         mutation: (store: JSONObject, state: JSONObject) -> T,
     ): T {
-        val storage = resolveAuthStorage(rootfsDir)
-        val databaseFile = storage.file
-        databaseFile.parentFile?.mkdirs()
-        SQLiteDatabase.openOrCreateDatabase(databaseFile, null).use { db ->
-            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
-            db.execSQL("PRAGMA synchronous = NORMAL")
-            db.beginTransaction()
-            var snapshot: RawAuthSnapshot? = null
-            var mirrorPersisted = false
-            try {
-                prepareAuthStorage(db, storage)
-                val currentSnapshot = readRawSnapshotInTransaction(rootfsDir, db, storage, null)
-                snapshot = currentSnapshot
-                val store = selectSelectionRestoreStoreBase(currentSnapshot)
-                if (!store.has("version")) store.put("version", 1)
-                if (store.optJSONObject("profiles") == null) store.put("profiles", JSONObject())
-                val state = selectStateBase(currentSnapshot)
-                val result = mutation(store, state)
-                persistSelectionOnlyInTransaction(
-                    rootfsDir = rootfsDir,
-                    db = db,
-                    storage = storage,
-                    snapshot = currentSnapshot,
-                    store = store,
-                    state = state,
-                    hooks = hooks,
-                )
-                mirrorPersisted = true
-                val after = readRawSnapshotInTransaction(rootfsDir, db, storage, null)
-                check(jsonContentEquals(after.sqliteStore, store)) {
-                    "OpenClaw non-OpenAI auth profile store read-back mismatch."
-                }
-                check(jsonContentEquals(after.sqliteState, state)) {
-                    "OpenClaw non-OpenAI auth profile state read-back mismatch."
-                }
-                db.setTransactionSuccessful()
-                return result
-            } catch (failure: Throwable) {
-                if (mirrorPersisted) {
-                    try {
-                        restoreJsonSnapshot(rootfsDir, snapshot?.jsonStore)
-                    } catch (rollbackFailure: Throwable) {
-                        failure.addSuppressed(rollbackFailure)
-                    }
-                }
-                throw failure
-            } finally {
-                db.endTransaction()
+        return mutateAuthStore(rootfsDir) { db, storage, currentSnapshot, mirrorPersisted ->
+            val store = selectSelectionRestoreStoreBase(currentSnapshot)
+            if (!store.has("version")) store.put("version", 1)
+            if (store.optJSONObject("profiles") == null) store.put("profiles", JSONObject())
+            val state = selectStateBase(currentSnapshot)
+            val result = mutation(store, state)
+            persistAuthPayloadInTransaction(rootfsDir, db, storage, currentSnapshot, store, state, mirrorPersisted, hooks)
+            val after = readRawSnapshotInTransaction(rootfsDir, db, storage, null)
+            check(jsonContentEquals(after.sqliteStore, store)) {
+                "OpenClaw non-OpenAI auth profile store read-back mismatch."
             }
+            check(jsonContentEquals(after.sqliteState, state)) {
+                "OpenClaw non-OpenAI auth profile state read-back mismatch."
+            }
+            result
         }
     }
 
@@ -685,6 +617,39 @@ internal object OpenClawAuthProfileStore {
         )
     }
 
+    fun hasGitHubCopilotProfile(rootfsDir: File, cachedAuthenticated: Boolean = false): Boolean {
+        fun hasToken(store: JSONObject?): Boolean {
+            val profiles = store?.optJSONObject("profiles") ?: return false
+            for (id in profiles.keys()) {
+                val profile = profiles.optJSONObject(id) ?: continue
+                if (!profile.optString("provider").trim().equals("github-copilot", ignoreCase = true)) continue
+                if (!(profile.opt("token") as? String).isNullOrBlank() || hasOpenClawSecretRef(profile, "tokenRef")) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        return try {
+            withOperationLock {
+                val storage = resolveAuthStorage(rootfsDir)
+                val store = readSqliteRow(storage, storage.store)
+                // Shared ownership retires both the JSON mirror and the cached login flag.
+                val configured = hasToken(store)
+                if (storage.shared || configured) return@withOperationLock configured
+                val legacy = readJsonStore(rootfsDir)
+                hasToken(legacy) || (store == null && legacy == null && cachedAuthenticated)
+            }
+        } catch (_: androidx.sqlite.SQLiteException) {
+            false
+        } catch (_: org.json.JSONException) {
+            false
+        } catch (_: IllegalStateException) {
+            // A detached journal is not an invitation to fall back to legacy credentials.
+            false
+        }
+    }
+
     fun hasUsableCanonicalCodexOAuth(rootfsDir: File): Boolean {
         return withOperationLock {
             val snapshot = readRawSnapshotUnlocked(rootfsDir)
@@ -710,11 +675,7 @@ internal object OpenClawAuthProfileStore {
             val storage = resolveAuthStorage(rootfsDir)
             if (!storage.file.isFile) return@withOperationLock false
             val sqliteSnapshot = runCatching {
-                SQLiteDatabase.openDatabase(
-                    storage.file.path,
-                    null,
-                    SQLiteDatabase.OPEN_READONLY,
-                ).use { db ->
+                OpenClawSqlite.read(storage.file) { db ->
                     val store = readSqliteRow(db, storage, storage.store)
                     val state = readSqliteRow(db, storage, storage.state)
                     if (store == null || state == null) null else store to state
@@ -827,7 +788,9 @@ internal object OpenClawAuthProfileStore {
         withOperationLock {
             performCanonicalMutation(rootfsDir, hooks = hooks) { snapshot ->
                 val payload = buildCredentialMutationPayload(snapshot)
-                payload.store.getJSONObject("profiles").put(
+                val profiles = payload.store.getJSONObject("profiles")
+                checkWritableSlot(profiles, CANONICAL_CODEX_PROFILE_ID, CredentialType.OAUTH)
+                profiles.put(
                     CANONICAL_CODEX_PROFILE_ID,
                     JSONObject().apply {
                         put("type", "oauth")
@@ -857,7 +820,9 @@ internal object OpenClawAuthProfileStore {
         withOperationLock {
             performCanonicalMutation(rootfsDir, apiKey, hooks) { snapshot ->
                 val payload = buildCredentialMutationPayload(snapshot)
-                payload.store.getJSONObject("profiles").put(
+                val profiles = payload.store.getJSONObject("profiles")
+                checkWritableSlot(profiles, CANONICAL_API_KEY_PROFILE_ID, CredentialType.API_KEY)
+                profiles.put(
                     CANONICAL_API_KEY_PROFILE_ID,
                     JSONObject().apply {
                         put("type", "api_key")
@@ -1044,6 +1009,9 @@ internal object OpenClawAuthProfileStore {
             performCanonicalMutation(rootfsDir, hooks = MigrationHooks()) { snapshot ->
                 val payload = buildCredentialMutationPayload(snapshot)
                 val profiles = payload.store.getJSONObject("profiles")
+                if (!jsonContentEquals(profiles.optJSONObject(CANONICAL_API_KEY_PROFILE_ID), previous.credential)) {
+                    checkWritableSlot(profiles, CANONICAL_API_KEY_PROFILE_ID, CredentialType.API_KEY)
+                }
                 if (previous.credential == null) {
                     profiles.remove(CANONICAL_API_KEY_PROFILE_ID)
                 } else {
@@ -1071,51 +1039,20 @@ internal object OpenClawAuthProfileStore {
         previous: OpenAiSelectionSnapshot,
     ) {
         withOperationLock {
-            val storage = resolveAuthStorage(rootfsDir)
-            val databaseFile = storage.file
-            databaseFile.parentFile?.mkdirs()
-            SQLiteDatabase.openOrCreateDatabase(databaseFile, null).use { db ->
-                db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
-                db.execSQL("PRAGMA synchronous = NORMAL")
-                db.beginTransaction()
-                var before: RawAuthSnapshot? = null
-                var mirrorPersisted = false
-                try {
-                    prepareAuthStorage(db, storage)
-                    val currentSnapshot = readRawSnapshotInTransaction(rootfsDir, db, storage, null)
-                    before = currentSnapshot
-                    val store = selectSelectionRestoreStoreBase(currentSnapshot)
-                    val state = selectStateBase(currentSnapshot)
-                    restoreSelectionContainer(state, "lastGood", previous.lastGood)
-                    restoreSelectionContainer(state, "order", previous.order)
-                    persistSelectionOnlyInTransaction(
-                        rootfsDir,
-                        db,
-                        storage,
-                        currentSnapshot,
-                        store,
-                        state,
-                    )
-                    mirrorPersisted = true
-                    val after = readRawSnapshotInTransaction(rootfsDir, db, storage, null)
-                    check(selectionSnapshotEquals(captureOpenAiSelectionSnapshotUnlocked(after), previous)) {
-                        "OpenClaw OpenAI auth selection read-back mismatch."
-                    }
-                    check(jsonContentEquals(after.sqliteStore, store)) {
-                        "OpenClaw credential payload changed while restoring OpenAI selection."
-                    }
-                    db.setTransactionSuccessful()
-                } catch (failure: Throwable) {
-                    if (mirrorPersisted) {
-                        try {
-                            restoreJsonSnapshot(rootfsDir, before?.jsonStore)
-                        } catch (rollbackFailure: Throwable) {
-                            failure.addSuppressed(rollbackFailure)
-                        }
-                    }
-                    throw failure
-                } finally {
-                    db.endTransaction()
+            mutateAuthStore(rootfsDir) { db, storage, currentSnapshot, mirrorPersisted ->
+                val store = selectSelectionRestoreStoreBase(currentSnapshot)
+                val state = selectStateBase(currentSnapshot)
+                restoreSelectionContainer(state, "lastGood", previous.lastGood)
+                restoreSelectionContainer(state, "order", previous.order)
+                persistAuthPayloadInTransaction(rootfsDir, db, storage, currentSnapshot, store, state, mirrorPersisted)
+                val after = readRawSnapshotInTransaction(rootfsDir, db, storage, null)
+                // Other providers can have added lastGood/order since the OpenAI snapshot.
+                // Verify the merged containers, not their presence before those writes.
+                check(jsonContentEquals(after.sqliteState, state)) {
+                    "OpenClaw OpenAI auth selection read-back mismatch."
+                }
+                check(jsonContentEquals(after.sqliteStore, store)) {
+                    "OpenClaw credential payload changed while restoring OpenAI selection."
                 }
             }
         }
@@ -1171,16 +1108,6 @@ internal object OpenClawAuthProfileStore {
                 state.remove(containerName)
             }
         }
-    }
-
-    private fun selectionSnapshotEquals(
-        left: OpenAiSelectionSnapshot,
-        right: OpenAiSelectionSnapshot,
-    ): Boolean {
-        return left.lastGood.wasPresent == right.lastGood.wasPresent &&
-            left.order.wasPresent == right.order.wasPresent &&
-            jsonContentEquals(left.lastGood.values, right.lastGood.values) &&
-            jsonContentEquals(left.order.values, right.order.values)
     }
 
     private fun removeCredentialTypeMutation(
@@ -1247,9 +1174,11 @@ internal object OpenClawAuthProfileStore {
             credentialType(it.credential) == CredentialType.OAUTH && !hasUnresolvedOAuthReference(it.credential)
         }
         val oauthCandidates = allOAuthCandidates.filter { isUsableOAuth(it.credential) }
-        val profileApiKeyCandidates = candidates.filter {
-            credentialType(it.credential) == CredentialType.API_KEY && isUsableApiKey(it.credential)
-        }
+        // A legacy mirror can repeat a SQLite profile. Different profile IDs, even those with
+        // the same key, have independent metadata, authorization lifetimes and usage history.
+        val storedApiKeys = candidates.filter { credentialType(it.credential) == CredentialType.API_KEY }
+            .distinctBy { it.profileId }
+        val profileApiKeyCandidates = storedApiKeys.filter { isUsableApiKey(it.credential) }
         val apiKeyCandidates = if (profileApiKeyCandidates.isNotEmpty()) {
             profileApiKeyCandidates
         } else {
@@ -1270,8 +1199,33 @@ internal object OpenClawAuthProfileStore {
 
         val profiles = mergePreservedProfiles(snapshot)
         val store = JSONObject().put("version", 1).put("profiles", profiles)
+        val previous = snapshot.sqliteStore ?: snapshot.jsonStore
+        if (previous != null) {
+            for (key in previous.keys()) {
+                when (key) {
+                    "profiles", "lastGood", "order", "usageStats" -> Unit
+                    else -> store.put(key, previous.get(key))
+                }
+            }
+        }
         val state = selectStateBase(snapshot)
         removeLegacyProviderState(state)
+
+        for (key in storedApiKeys) {
+            if (isRetiredOpenAiId(key.profileId)) continue
+            check(!profiles.has(key.profileId)) { "Conflicting auth profile bindings; original credentials retained." }
+            profiles.put(key.profileId, canonicalCredential(key.credential))
+        }
+        // A reference in the canonical slot is not an inline key. Neither a named key nor a
+        // preference may replace it implicitly, including while another provider is updated.
+        val activeApiKey = if (profiles.has(CANONICAL_API_KEY_PROFILE_ID)) {
+            profileApiKeyCandidates.firstOrNull { it.profileId == CANONICAL_API_KEY_PROFILE_ID }
+        } else {
+            val selected = activeProfileId(state)
+            apiKeyCandidates.maxWithOrNull(apiKeyCandidateComparator().thenBy { it.profileId == selected })?.also {
+                profiles.put(CANONICAL_API_KEY_PROFILE_ID, canonicalCredential(it.credential))
+            }
+        }
 
         val oauthByIdentity = allOAuthCandidates.groupBy(::oauthIdentity)
         val bestOAuthByIdentity = oauthByIdentity.mapValues { (_, identityCandidates) ->
@@ -1282,9 +1236,7 @@ internal object OpenClawAuthProfileStore {
         }
         val activeOAuth = chooseActiveOAuth(snapshot, oauthCandidates, usableOAuthByIdentity)
         if (activeOAuth != null) {
-            check(profiles.optJSONObject(CANONICAL_CODEX_PROFILE_ID)?.let(::hasUnresolvedOAuthReference) != true) {
-                "An unresolved OAuth reference occupies the canonical active profile; original binding retained."
-            }
+            checkWritableSlot(profiles, CANONICAL_CODEX_PROFILE_ID, CredentialType.OAUTH)
             profiles.put(CANONICAL_CODEX_PROFILE_ID, canonicalCredential(activeOAuth.credential))
         }
         val namedOAuthProfileIds = preserveNamedOAuthProfiles(
@@ -1295,9 +1247,19 @@ internal object OpenClawAuthProfileStore {
             activeOAuth = activeOAuth,
         )
 
-        val activeApiKey = apiKeyCandidates.maxWithOrNull(apiKeyCandidateComparator())
-        if (activeApiKey != null) {
-            profiles.put(CANONICAL_API_KEY_PROFILE_ID, canonicalCredential(activeApiKey.credential))
+        val usageStats = state.optJSONObject("usageStats")
+        for (key in storedApiKeys) {
+            if (!isRetiredOpenAiId(key.profileId)) continue
+            val suffix = key.profileId.substringAfter(':')
+            if (suffix == "default" && key === activeApiKey) continue
+            val preferredId = if (suffix == "default") {
+                CANONICAL_API_KEY_PROFILE_ID
+            } else {
+                "$OPENAI_PROVIDER:${sanitizeProfileSuffix(suffix)}"
+            }
+            val id = allocateProfileId(profiles, preferredId)
+            profiles.put(id, canonicalCredential(key.credential))
+            usageStats?.optJSONObject(key.profileId)?.let { copyUsageStatsToProfile(usageStats, it, id) }
         }
 
         val selectedType = resolveActiveCredentialType(
@@ -1316,6 +1278,22 @@ internal object OpenClawAuthProfileStore {
         remapOpenAiUsageStats(state, candidates, activeOAuth, namedOAuthProfileIds, activeApiKey)
         pruneStateToExistingProfiles(state, profiles)
         return CanonicalPayload(store, state, selectedType, activeProfileId)
+    }
+
+    private fun isRetiredOpenAiId(profileId: String): Boolean =
+        profileId == "openai:default" || profileId.startsWith("$LEGACY_CODEX_OAUTH_PROVIDER:")
+
+    private fun checkWritableSlot(profiles: JSONObject, profileId: String, type: CredentialType) {
+        val current = profiles.optJSONObject(profileId) ?: return
+        check(!hasUnresolvedOAuthReference(current)) {
+            "An unresolved OAuth reference occupies the canonical active profile; original binding retained."
+        }
+        check(isOpenAiProvider(current) && credentialType(current) == type) {
+            "The canonical auth profile belongs to another credential."
+        }
+        check(type != CredentialType.API_KEY || !hasApiKeyReference(current)) {
+            "The canonical API key uses an external reference. Remove it before saving an inline key."
+        }
     }
 
     private fun collectCredentialCandidates(snapshot: RawAuthSnapshot): List<CredentialCandidate> {
@@ -1417,10 +1395,7 @@ internal object OpenClawAuthProfileStore {
                         copyUsageStatsToProfile(usageStats, original, CANONICAL_CODEX_PROFILE_ID)
                     }
                 }
-                CredentialType.API_KEY -> if (
-                    activeApiKey != null &&
-                    candidate.credential.optString("key") == activeApiKey.credential.optString("key")
-                ) {
+                CredentialType.API_KEY -> if (candidate === activeApiKey) {
                     copyUsageStatsToProfile(usageStats, original, CANONICAL_API_KEY_PROFILE_ID)
                 }
                 null -> Unit
@@ -1522,60 +1497,48 @@ internal object OpenClawAuthProfileStore {
         return store
     }
 
-    private fun persistSelectionOnlyInTransaction(
+    private fun persistAuthPayloadInTransaction(
         rootfsDir: File,
-        db: SQLiteDatabase,
+        db: SQLiteConnection,
         storage: AuthSqliteStorage,
         snapshot: RawAuthSnapshot,
         store: JSONObject,
         state: JSONObject,
+        mirrorPersisted: (ByteArray?) -> Unit,
         hooks: MigrationHooks = MigrationHooks(),
-    ) {
+    ): Boolean {
         retainAuthorizationLifetimes(snapshot.sqliteStore ?: snapshot.jsonStore, store)
-        val mirror = buildJsonMirror(store, state)
         val sqliteChanged = !jsonContentEquals(snapshot.sqliteStore, store) ||
             !jsonContentEquals(snapshot.sqliteState, state)
-        val jsonChanged = if (storage.shared) {
-            authProfilesJsonFile(rootfsDir).isFile
-        } else {
-            !jsonContentEquals(snapshot.jsonStore, mirror)
+        if (sqliteChanged) {
+            upsertJsonRow(db, storage, storage.store, store)
+            hooks.afterStoreUpsert?.invoke()
+            upsertJsonRow(db, storage, storage.state, state)
         }
-        var jsonReplaced = false
-        try {
-            if (sqliteChanged) {
-                upsertJsonRow(db, storage, storage.store, store)
-                hooks.afterStoreUpsert?.invoke()
-                upsertJsonRow(db, storage, storage.state, state)
-            }
-            verifySqlitePayload(db, storage, store, state)
-            if (jsonChanged) {
-                if (storage.shared) {
-                    retireLegacyJsonStore(rootfsDir, hooks)
-                } else {
-                    writeJsonStoreAtomically(rootfsDir, mirror, hooks)
-                }
-                jsonReplaced = true
-            }
-            if (storage.shared) {
-                check(!authProfilesJsonFile(rootfsDir).exists()) {
-                    "Retired OpenClaw auth JSON store still exists after shared-state write."
-                }
+        verifySqlitePayload(db, storage, store, state)
+
+        val file = authProfilesJsonFile(rootfsDir)
+        val mirror = if (storage.shared) null else buildJsonMirror(store, state)
+        val jsonChanged = if (mirror == null) file.isFile else !jsonContentEquals(snapshot.jsonStore, mirror)
+        if (jsonChanged) {
+            // Rollback needs the exact bytes, even for an invalid or non-canonical retired file.
+            // Never expose these bytes to credential selection or to the store/state merge.
+            val original = if (file.isFile) file.readBytes() else null
+            if (mirror == null) {
+                retireLegacyJsonStore(rootfsDir, hooks)
             } else {
-                val verifiedMirror = readJsonStore(rootfsDir)
-                check(jsonContentEquals(verifiedMirror, mirror)) {
-                    "OpenClaw auth JSON mirror selection read-back mismatch."
-                }
+                writeJsonStoreAtomically(rootfsDir, mirror.toString(2).toByteArray(StandardCharsets.UTF_8), hooks)
             }
-        } catch (failure: Throwable) {
-            if (jsonReplaced) {
-                try {
-                    restoreJsonSnapshot(rootfsDir, snapshot.jsonStore)
-                } catch (rollbackFailure: Throwable) {
-                    failure.addSuppressed(rollbackFailure)
-                }
-            }
-            throw failure
+            mirrorPersisted(original)
         }
+        if (mirror == null) {
+            check(!file.exists()) { "Retired OpenClaw auth JSON store still exists after shared-state write." }
+        } else {
+            val verifiedMirror = readJsonStore(rootfsDir)
+            check(jsonContentEquals(verifiedMirror, mirror)) { "OpenClaw auth JSON mirror read-back mismatch." }
+            verifyCanonicalProfilesInMirror(store, verifiedMirror)
+        }
+        return sqliteChanged || jsonChanged
     }
 
     private fun retainAuthorizationLifetimes(previous: JSONObject?, store: JSONObject) {
@@ -1597,99 +1560,38 @@ internal object OpenClawAuthProfileStore {
         store.put(AUTHORIZATION_LIFETIMES, lifetimes)
     }
 
-    private fun persistCanonicalPayloadInTransaction(
-        rootfsDir: File,
-        db: SQLiteDatabase,
-        storage: AuthSqliteStorage,
-        snapshot: RawAuthSnapshot,
-        payload: CanonicalPayload,
-        hooks: MigrationHooks,
-    ): Boolean {
-        retainAuthorizationLifetimes(snapshot.sqliteStore ?: snapshot.jsonStore, payload.store)
-        verifyNoLegacyActiveReferences(payload.store, payload.state)
-        val sqliteChanged = !jsonContentEquals(snapshot.sqliteStore, payload.store) ||
-            !jsonContentEquals(snapshot.sqliteState, payload.state)
-        val mirror = buildJsonMirror(payload.store, payload.state)
-        val jsonChanged = if (storage.shared) {
-            authProfilesJsonFile(rootfsDir).isFile
-        } else {
-            !jsonContentEquals(snapshot.jsonStore, mirror)
-        }
-        var jsonReplaced = false
-        try {
-            if (sqliteChanged) {
-                upsertJsonRow(db, storage, storage.store, payload.store)
-                hooks.afterStoreUpsert?.invoke()
-                upsertJsonRow(db, storage, storage.state, payload.state)
-            }
-            verifySqlitePayload(db, storage, payload.store, payload.state)
-            if (jsonChanged) {
-                if (storage.shared) {
-                    retireLegacyJsonStore(rootfsDir, hooks)
-                } else {
-                    writeJsonStoreAtomically(rootfsDir, mirror, hooks)
-                }
-                jsonReplaced = true
-            }
-            if (storage.shared) {
-                check(!authProfilesJsonFile(rootfsDir).exists()) {
-                    "Retired OpenClaw auth JSON store still exists after shared-state write."
-                }
-            } else {
-                val verifiedMirror = readJsonStore(rootfsDir)
-                check(jsonContentEquals(verifiedMirror, mirror)) {
-                    "OpenClaw auth JSON mirror read-back mismatch."
-                }
-                verifyCanonicalProfilesInMirror(payload.store, verifiedMirror)
-            }
-            return sqliteChanged || jsonChanged
-        } catch (failure: Throwable) {
-            if (jsonReplaced) {
-                try {
-                    restoreJsonSnapshot(rootfsDir, snapshot.jsonStore)
-                } catch (rollbackFailure: Throwable) {
-                    failure.addSuppressed(rollbackFailure)
-                }
-            }
-            throw failure
-        }
-    }
-
-    private fun restoreJsonSnapshot(rootfsDir: File, store: JSONObject?) {
+    private fun restoreJsonSnapshot(rootfsDir: File, original: ByteArray?) {
         val authFile = authProfilesJsonFile(rootfsDir)
-        if (store == null) {
+        if (original == null) {
             if (authFile.isFile) {
                 check(authFile.delete()) { "Failed to remove OpenClaw auth JSON mirror during rollback." }
             }
         } else {
-            writeJsonStoreAtomically(rootfsDir, store, MigrationHooks())
+            writeJsonStoreAtomically(rootfsDir, original, MigrationHooks())
         }
     }
 
 
     private fun upsertJsonRow(
-        db: SQLiteDatabase,
+        db: SQLiteConnection,
         storage: AuthSqliteStorage,
         row: AuthSqliteRowSpec,
         payload: JSONObject,
         timestamp: Long = System.currentTimeMillis(),
     ) {
-        val values = ContentValues().apply {
-            put(row.keyColumn, row.rowKey)
-            put(row.jsonColumn, payload.toString())
-            put(storage.timestampColumn, timestamp)
+        db.prepare(
+            "INSERT OR REPLACE INTO ${row.table} (${row.keyColumn}, ${row.jsonColumn}, ${storage.timestampColumn}) " +
+                "VALUES (?, ?, ?)",
+        ).use {
+            it.bindText(1, row.rowKey)
+            it.bindText(2, payload.toString())
+            it.bindLong(3, timestamp)
+            it.step()
         }
-        val rowId = db.insertWithOnConflict(
-            row.table,
-            null,
-            values,
-            SQLiteDatabase.CONFLICT_REPLACE,
-        )
-        check(rowId != -1L) { "OpenClaw auth SQLite upsert failed for ${row.table}." }
     }
 
     private fun verifySqlitePayload(
-        db: SQLiteDatabase,
+        db: SQLiteConnection,
         storage: AuthSqliteStorage,
         store: JSONObject,
         state: JSONObject,
@@ -1724,7 +1626,7 @@ internal object OpenClawAuthProfileStore {
 
     private fun writeJsonStoreAtomically(
         rootfsDir: File,
-        store: JSONObject,
+        contents: ByteArray,
         hooks: MigrationHooks,
     ) {
         val authFile = authProfilesJsonFile(rootfsDir)
@@ -1732,7 +1634,7 @@ internal object OpenClawAuthProfileStore {
         val tempFile = File.createTempFile("${authFile.name}.", ".tmp", authFile.parentFile)
         try {
             FileOutputStream(tempFile).use { output ->
-                output.write(store.toString(2).toByteArray(StandardCharsets.UTF_8))
+                output.write(contents)
                 output.fd.sync()
             }
             hooks.beforeJsonReplace?.invoke()
@@ -1757,33 +1659,28 @@ internal object OpenClawAuthProfileStore {
         storage: AuthSqliteStorage,
         row: AuthSqliteRowSpec,
     ): JSONObject? {
-        if (!storage.file.isFile) return null
-        return runCatching {
-            SQLiteDatabase.openDatabase(
-                storage.file.path,
-                null,
-                SQLiteDatabase.OPEN_READONLY,
-            ).use { db ->
-                readSqliteRow(db, storage, row)
-            }
-        }.getOrNull()
-    }
-
-    private fun readSqliteRow(
-        db: SQLiteDatabase,
-        storage: AuthSqliteStorage,
-        row: AuthSqliteRowSpec,
-    ): JSONObject? {
-        db.rawQuery(
-            "SELECT ${row.jsonColumn} FROM ${row.table} WHERE ${row.keyColumn} = ?",
-            arrayOf(row.rowKey),
-        ).use { cursor ->
-            if (!cursor.moveToFirst()) return null
-            return JSONObject(cursor.getString(0))
+        if (OpenClawSqlite.isMissing(storage.file)) return null
+        return OpenClawSqlite.read(storage.file) { db ->
+            if (!db.hasTable(row.table)) return@read null
+            readSqliteRow(db, storage, row)
         }
     }
 
-    private fun ensureAgentSchema(db: SQLiteDatabase) {
+    private fun readSqliteRow(
+        db: SQLiteConnection,
+        storage: AuthSqliteStorage,
+        row: AuthSqliteRowSpec,
+    ): JSONObject? {
+        db.prepare(
+            "SELECT ${row.jsonColumn} FROM ${row.table} WHERE ${row.keyColumn} = ?",
+        ).use { cursor ->
+            cursor.bindText(1, row.rowKey)
+            if (!cursor.step()) return null
+            return JSONObject(cursor.getText(0))
+        }
+    }
+
+    private fun ensureAgentSchema(db: SQLiteConnection) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS schema_meta (
@@ -1842,15 +1739,12 @@ internal object OpenClawAuthProfileStore {
             )
             """.trimIndent(),
         )
-        val userVersion = db.rawQuery("PRAGMA user_version", null).use { cursor ->
-            check(cursor.moveToFirst())
-            cursor.getInt(0)
-        }
-        val metadataVersion = db.rawQuery(
+        val userVersion = db.scalarLong("PRAGMA user_version").toInt()
+        val metadataVersion = db.prepare(
             "SELECT schema_version FROM schema_meta WHERE meta_key = ?",
-            arrayOf(PRIMARY_ROW_KEY),
         ).use { cursor ->
-            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+            cursor.bindText(1, PRIMARY_ROW_KEY)
+            if (cursor.step()) cursor.getInt(0) else 0
         }
         if (userVersion > AGENT_SCHEMA_VERSION || metadataVersion > AGENT_SCHEMA_VERSION) {
             return
@@ -1858,26 +1752,28 @@ internal object OpenClawAuthProfileStore {
         db.execSQL("PRAGMA user_version = $AGENT_SCHEMA_VERSION")
 
         val now = System.currentTimeMillis()
-        val values = ContentValues().apply {
-            put("meta_key", PRIMARY_ROW_KEY)
-            put("role", "agent")
-            put("schema_version", AGENT_SCHEMA_VERSION)
-            put("agent_id", AGENT_ID)
-            putNull("app_version")
-            put("created_at", now)
-            put("updated_at", now)
+        db.prepare(
+            "INSERT OR REPLACE INTO schema_meta " +
+                "(meta_key, role, schema_version, agent_id, app_version, created_at, updated_at) " +
+                "VALUES (?, 'agent', ?, ?, NULL, ?, ?)",
+        ).use {
+            it.bindText(1, PRIMARY_ROW_KEY)
+            it.bindInt(2, AGENT_SCHEMA_VERSION)
+            it.bindText(3, AGENT_ID)
+            it.bindLong(4, now)
+            it.bindLong(5, now)
+            it.step()
         }
-        db.insertWithOnConflict("schema_meta", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    private fun assertCompatibleSchemaOwner(db: SQLiteDatabase) {
-        db.rawQuery(
+    private fun assertCompatibleSchemaOwner(db: SQLiteConnection) {
+        db.prepare(
             "SELECT role, agent_id FROM schema_meta WHERE meta_key = ?",
-            arrayOf(PRIMARY_ROW_KEY),
         ).use { cursor ->
-            if (!cursor.moveToFirst()) return
-            val role = cursor.getString(0)
-            val agentId = if (cursor.isNull(1)) null else cursor.getString(1)
+            cursor.bindText(1, PRIMARY_ROW_KEY)
+            if (!cursor.step()) return
+            val role = cursor.getText(0)
+            val agentId = if (cursor.isNull(1)) null else cursor.getText(1)
             check(role == "agent") { "OpenClaw agent database has schema role $role; expected agent." }
             check(agentId.isNullOrBlank() || agentId == AGENT_ID) {
                 "OpenClaw agent database belongs to agent $agentId; expected $AGENT_ID."
@@ -1994,10 +1890,7 @@ internal object OpenClawAuthProfileStore {
         }
         check(state.optJSONObject("lastGood")?.has(LEGACY_CODEX_OAUTH_PROVIDER) != true)
         check(state.optJSONObject("order")?.has(LEGACY_CODEX_OAUTH_PROVIDER) != true)
-        check(selectedProfileIds(state).all {
-            profiles.optJSONObject(it) != null &&
-                !it.startsWith("$LEGACY_CODEX_OAUTH_PROVIDER:") && it != "openai:default"
-        })
+        check(selectedProfileIds(state).all { profiles.optJSONObject(it) != null && !isRetiredOpenAiId(it) })
     }
 
     private fun verifyCanonicalProfilesInMirror(store: JSONObject, mirror: JSONObject?) {
@@ -2057,17 +1950,22 @@ internal object OpenClawAuthProfileStore {
     // renamed or regrouped with another account until the full inline credential exists.
     private fun hasUnresolvedOAuthReference(credential: JSONObject): Boolean =
         credentialType(credential) == CredentialType.OAUTH && credential.has("oauthRef") &&
-            (credential.optString("access").isBlank() || credential.optString("refresh").isBlank() ||
+            ((credential.opt("access") as? String).isNullOrBlank() ||
+                (credential.opt("refresh") as? String).isNullOrBlank() ||
                 credential.optDouble("expires", Double.NaN).let { !it.isFinite() || it <= 0.0 })
 
     private fun isUsableOAuth(credential: JSONObject): Boolean {
+        if (hasUnresolvedOAuthReference(credential)) return false
         if (credential.optString("refresh").isNotBlank()) return true
         return credential.optString("access").isNotBlank() &&
             credential.optLong("expires", 0L) > System.currentTimeMillis()
     }
 
+    private fun hasApiKeyReference(credential: JSONObject): Boolean =
+        credential.has("keyRef") || credential.opt("key") is JSONObject
+
     private fun isUsableApiKey(credential: JSONObject): Boolean {
-        return credential.optString("key").isNotBlank()
+        return !hasApiKeyReference(credential) && !(credential.opt("key") as? String).isNullOrBlank()
     }
 
     private fun isOpenAiProvider(credential: JSONObject): Boolean {
@@ -2095,7 +1993,8 @@ internal object OpenClawAuthProfileStore {
     }
 
     private fun allocateProfileId(profiles: JSONObject, preferredId: String): String {
-        if (!profiles.has(preferredId)) return preferredId
+        if (preferredId != CANONICAL_CODEX_PROFILE_ID && preferredId != CANONICAL_API_KEY_PROFILE_ID &&
+            !profiles.has(preferredId)) return preferredId
         var suffix = 2
         while (profiles.has("$preferredId-$suffix")) suffix += 1
         return "$preferredId-$suffix"

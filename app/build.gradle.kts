@@ -59,8 +59,8 @@ android {
         applicationId = productionAppId
         minSdk = 26
         targetSdk = 36
-        versionCode = 388
-        versionName = "2.3.81"
+        versionCode = 390
+        versionName = "2.3.83"
         buildConfigField("boolean", "ISOLATED_CODEX_RUNTIME", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -131,6 +131,7 @@ android {
         getByName("debug") {
             assets.srcDirs("../install_time_assets/src/main/assets")
         }
+        getByName("androidTest").assets.srcDir("src/test/resources/com/coderred/andclaw/proroot")
     }
 
     androidResources {
@@ -179,6 +180,17 @@ if (isolatedCodexExperiment) tasks.matching { it.name == "packageDevDebug" || it
     dependsOn(requireDevDebugIsolatedCodexAssets)
 }
 
+// SQLite 3.53.4: supports STRICT and includes the WAL-reset fix missing from 2.7.1.
+val sqliteVersion = "2.8.0-alpha04"
+
+// Robolectric needs the same driver with the host JNI library, not the APK's Android binaries.
+configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
+    resolutionStrategy.dependencySubstitution {
+        substitute(module("androidx.sqlite:sqlite-bundled"))
+            .using(module("androidx.sqlite:sqlite-bundled-jvm:$sqliteVersion"))
+    }
+}
+
 dependencies {
     // Compose BOM
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
@@ -202,6 +214,7 @@ dependencies {
 
     // DataStore
     implementation("androidx.datastore:datastore-preferences:1.2.0")
+    implementation("androidx.sqlite:sqlite-bundled:$sqliteVersion")
 
     // Browser (Chrome Custom Tabs)
     implementation("androidx.browser:browser:1.8.0")

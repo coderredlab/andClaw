@@ -1,7 +1,6 @@
 package com.coderred.andclaw.proroot
 
-import android.content.ContentValues
-import android.database.sqlite.SQLiteDatabase
+import androidx.sqlite.SQLiteConnection
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,9 +34,9 @@ internal object OpenClawPluginInstallStateStore {
         nowEpochMs: Long,
     ): MergeResult {
         val databaseFile = File(rootfsDir, OPENCLAW_STATE_SQLITE_PATH)
-        if (!databaseFile.isFile) return unchangedMergeResult()
+        if (OpenClawSqlite.isMissing(databaseFile)) return unchangedMergeResult()
 
-        SQLiteDatabase.openDatabase(databaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+        OpenClawSqlite.write(databaseFile) { db ->
             val canonicalRow = readCanonicalInstalledPluginIndexRow(db)
             if (canonicalRow != null) {
                 return mergeCanonicalInstalledPluginIndex(
@@ -154,7 +153,7 @@ internal object OpenClawPluginInstallStateStore {
     }
 
     private fun mergeCanonicalInstalledPluginIndex(
-        db: SQLiteDatabase,
+        db: SQLiteConnection,
         row: CanonicalInstalledPluginIndexRow,
         template: JSONObject,
         nowEpochMs: Long,
@@ -223,21 +222,11 @@ internal object OpenClawPluginInstallStateStore {
         index.put("plugins", mergedPlugins)
         val revision = maxOf(nowEpochMs, row.revision + 1)
         row.envelope.put("revision", revision)
-        db.beginTransaction()
-        try {
-            val values = ContentValues().apply {
-                put("value_json", row.envelope.toString())
-                put("updated_at_ms", revision)
-            }
-            db.update(
-                CONFIG_MACHINE_STATE_TABLE,
-                values,
-                "state_key = ?",
-                arrayOf(CANONICAL_INSTALLED_PLUGIN_INDEX_KEY),
-            )
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+        db.prepare("UPDATE $CONFIG_MACHINE_STATE_TABLE SET value_json = ?, updated_at_ms = ? WHERE state_key = ?").use {
+            it.bindText(1, row.envelope.toString())
+            it.bindLong(2, revision)
+            it.bindText(3, CANONICAL_INSTALLED_PLUGIN_INDEX_KEY)
+            it.step()
         }
         return MergeResult(
             changed = true,
@@ -248,28 +237,26 @@ internal object OpenClawPluginInstallStateStore {
     }
 
     private fun mergeLegacyInstalledPluginIndex(
-        db: SQLiteDatabase,
+        db: SQLiteConnection,
         template: JSONObject,
         nowEpochMs: Long,
     ): MergeResult {
-        if (!sqliteTableExists(db, LEGACY_INSTALLED_PLUGIN_INDEX_TABLE)) return unchangedMergeResult()
-        var installRecordsRaw: String? = null
-        var pluginsRaw: String? = null
-        db.rawQuery(
+        if (!db.hasTable(LEGACY_INSTALLED_PLUGIN_INDEX_TABLE)) return unchangedMergeResult()
+        val installRecords: JSONObject
+        val existingPlugins: JSONArray
+        db.prepare(
             """
             SELECT install_records_json, plugins_json
               FROM installed_plugin_index
              WHERE index_key = ?
             """.trimIndent(),
-            arrayOf(LEGACY_INSTALLED_PLUGIN_INDEX_KEY),
         ).use { cursor ->
-            if (!cursor.moveToFirst()) return unchangedMergeResult()
-            installRecordsRaw = cursor.getString(0)
-            pluginsRaw = cursor.getString(1)
+            cursor.bindText(1, LEGACY_INSTALLED_PLUGIN_INDEX_KEY)
+            if (!cursor.step()) return unchangedMergeResult()
+            installRecords = if (cursor.isNull(0)) JSONObject() else JSONObject(cursor.getText(0))
+            existingPlugins = if (cursor.isNull(1)) JSONArray() else JSONArray(cursor.getText(1))
         }
 
-        val installRecords = JSONObject(installRecordsRaw ?: "{}")
-        val existingPlugins = JSONArray(pluginsRaw ?: "[]")
         val templateRecords = template.optJSONObject("installRecords")
             ?: throw SetupException("Bundled OpenClaw plugin install records are missing installRecords")
         val beforeState = ManagedPluginState(
@@ -289,22 +276,15 @@ internal object OpenClawPluginInstallStateStore {
         val changed = beforeInstallRecords != installRecords.toString() ||
             beforePlugins != mergedPlugins.toString()
         if (changed) {
-            db.beginTransaction()
-            try {
-                val values = ContentValues().apply {
-                    put("install_records_json", installRecords.toString())
-                    put("plugins_json", mergedPlugins.toString())
-                    put("updated_at_ms", nowEpochMs)
-                }
-                db.update(
-                    LEGACY_INSTALLED_PLUGIN_INDEX_TABLE,
-                    values,
-                    "index_key = ?",
-                    arrayOf(LEGACY_INSTALLED_PLUGIN_INDEX_KEY),
-                )
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
+            db.prepare(
+                "UPDATE $LEGACY_INSTALLED_PLUGIN_INDEX_TABLE " +
+                    "SET install_records_json = ?, plugins_json = ?, updated_at_ms = ? WHERE index_key = ?",
+            ).use {
+                it.bindText(1, installRecords.toString())
+                it.bindText(2, mergedPlugins.toString())
+                it.bindLong(3, nowEpochMs)
+                it.bindText(4, LEGACY_INSTALLED_PLUGIN_INDEX_KEY)
+                it.step()
             }
         }
         return MergeResult(
@@ -426,18 +406,18 @@ internal object OpenClawPluginInstallStateStore {
         return JSONObject(file.readText())
     }
 
-    private fun readCanonicalInstalledPluginIndexRow(db: SQLiteDatabase): CanonicalInstalledPluginIndexRow? {
-        if (!sqliteTableExists(db, CONFIG_MACHINE_STATE_TABLE)) return null
-        db.rawQuery(
+    private fun readCanonicalInstalledPluginIndexRow(db: SQLiteConnection): CanonicalInstalledPluginIndexRow? {
+        if (!db.hasTable(CONFIG_MACHINE_STATE_TABLE)) return null
+        db.prepare(
             """
             SELECT value_json
               FROM config_machine_state
              WHERE state_key = ?
             """.trimIndent(),
-            arrayOf(CANONICAL_INSTALLED_PLUGIN_INDEX_KEY),
         ).use { cursor ->
-            if (!cursor.moveToFirst()) return null
-            val envelope = runCatching { JSONObject(cursor.getString(0)) }.getOrNull() ?: return null
+            cursor.bindText(1, CANONICAL_INSTALLED_PLUGIN_INDEX_KEY)
+            if (!cursor.step() || cursor.isNull(0)) return null
+            val envelope = runCatching { JSONObject(cursor.getText(0)) }.getOrNull() ?: return null
             val revision = envelope.opt("revision") as? Number ?: return null
             val index = envelope.optJSONObject("index") ?: return null
             if (!isMergeableCanonicalInstalledPluginIndex(index)) return null
@@ -458,23 +438,23 @@ internal object OpenClawPluginInstallStateStore {
             index.optJSONArray("diagnostics") != null
     }
 
-    private fun hasCanonicalInstalledPluginIndexRow(db: SQLiteDatabase): Boolean {
-        if (!sqliteTableExists(db, CONFIG_MACHINE_STATE_TABLE)) return false
-        db.rawQuery(
+    private fun hasCanonicalInstalledPluginIndexRow(db: SQLiteConnection): Boolean {
+        if (!db.hasTable(CONFIG_MACHINE_STATE_TABLE)) return false
+        db.prepare(
             """
             SELECT 1
               FROM config_machine_state
              WHERE state_key = ?
             """.trimIndent(),
-            arrayOf(CANONICAL_INSTALLED_PLUGIN_INDEX_KEY),
         ).use { cursor ->
-            return cursor.moveToFirst()
+            cursor.bindText(1, CANONICAL_INSTALLED_PLUGIN_INDEX_KEY)
+            return cursor.step()
         }
     }
 
     private fun readSharedStateIndex(databaseFile: File): SharedStateIndex? {
         if (!databaseFile.isFile) return null
-        SQLiteDatabase.openDatabase(databaseFile.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+        OpenClawSqlite.read(databaseFile) { db ->
             val row = readCanonicalInstalledPluginIndexRow(db) ?: return null
             val index = row.envelope.optJSONObject("index") ?: return null
             return SharedStateIndex(
@@ -575,15 +555,6 @@ internal object OpenClawPluginInstallStateStore {
             normalized.substring(index + 1)
         } else {
             name
-        }
-    }
-
-    private fun sqliteTableExists(db: SQLiteDatabase, tableName: String): Boolean {
-        db.rawQuery(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            arrayOf(tableName),
-        ).use { cursor ->
-            return cursor.moveToFirst()
         }
     }
 

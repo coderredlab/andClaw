@@ -1,6 +1,5 @@
 package com.coderred.andclaw.proroot
 
-import android.database.sqlite.SQLiteDatabase
 import android.os.Process
 import android.system.ErrnoException
 import android.system.Os
@@ -35,19 +34,13 @@ internal object OpenClawAgentLeaseDiagnostics {
         val databaseFile = File(rootfsDir, "root/.openclaw/state/openclaw.sqlite")
         if (!databaseFile.isFile) return result.put("databaseStatus", "missing")
         try {
-            SQLiteDatabase.openDatabase(databaseFile.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { database ->
-                val hasLeases = database.rawQuery(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_database_leases'",
-                    null,
-                ).use { it.moveToFirst() }
-                if (!hasLeases) return result.put("databaseStatus", "lease_table_missing")
-                database.rawQuery(
+            OpenClawSqlite.read(databaseFile) { database ->
+                if (!database.hasTable("agent_database_leases")) return result.put("databaseStatus", "lease_table_missing")
+                database.prepare(
                     "SELECT owner_pid, owner_start_time, COUNT(*) FROM agent_database_leases " +
                         "GROUP BY owner_pid, owner_start_time ORDER BY owner_pid LIMIT ${MAX_OWNERS + 1}",
-                    null,
                 ).use { cursor ->
-                    result.put("truncated", cursor.count > MAX_OWNERS)
-                    while (owners.length() < MAX_OWNERS && cursor.moveToNext()) {
+                    while (owners.length() < MAX_OWNERS && cursor.step()) {
                         val pid = cursor.getLong(0)
                         val owner = JSONObject()
                             .put("pid", pid)
@@ -87,6 +80,7 @@ internal object OpenClawAgentLeaseDiagnostics {
                             owner.put("hostStatusReadError", error.javaClass.simpleName)
                         }
                     }
+                    result.put("truncated", owners.length() == MAX_OWNERS && cursor.step())
                 }
             }
             result.put("databaseStatus", "read_only")

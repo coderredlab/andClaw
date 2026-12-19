@@ -1,6 +1,9 @@
 package com.coderred.andclaw.proroot
 
+import android.util.JsonReader
+import android.util.JsonToken
 import java.io.File
+import java.io.StringReader
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -16,10 +19,9 @@ internal object OpenClawGatewayLockRecovery {
     const val DATABASE_PATH = "$STATE_DIR/state/openclaw.sqlite"
     private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
     private val roles = setOf("gateway", "agent-embedded", "skill-workshop-apply", "sqlite-maintenance")
-    private val payloadKeys = setOf(
-        "pid", "ownerId", "stateOwnerKind", "cronOwnerProjection", "createdAt", "configPath",
-        "port", "role", "stateDir", "startTime", "processNamespace",
-    )
+    private val machineIdentity = Regex("[a-f0-9]{64}")
+    private val windowsBootId = Regex("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{7}Z")
+    private val freebsdBootId = Regex("[a-f0-9]{32}")
     private val uuid = Regex("[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
     private val configLockName = "gateway.${hash(CONFIG_PATH, 8)}.lock"
     private val stateOwnerName = "state.${hash(DATABASE_PATH, 16)}.lock"
@@ -62,51 +64,83 @@ internal object OpenClawGatewayLockRecovery {
     private fun boundedRead(root: Path, path: Path): OpenClawLockSnapshotReader.Snapshot? =
         OpenClawLockSnapshotReader.read(root, root.relativize(path).toString())
 
-    private fun positiveInteger(value: Any?, max: Long): Long? {
-        if (value !is Int && value !is Long) return null
-        return (value as Number).toLong().takeIf { it in 1..max }
+    private fun JsonReader.stringValue(): String? =
+        if (peek() == JsonToken.STRING) nextString() else null
+
+    private fun JsonReader.integer(min: Long, max: Long): Long? {
+        if (peek() != JsonToken.NUMBER) return null
+        // Do not round through Double or accept fractional/exponent spellings as kernel ticks.
+        val text = nextString()
+        if (text.startsWith('-')) return null
+        return text.toLongOrNull()?.takeIf { it in min..max }
     }
 
-    private fun validNamespace(value: Any?): Boolean {
-        if (value == JSONObject.NULL) return true
-        val namespace = value as? JSONObject ?: return false
-        val platform = namespace.opt("platform") as? String ?: return false
-        val host = namespace.opt("host") as? String ?: return false
-        val identity = namespace.opt("identity") as? String ?: return false
-        if (host.isEmpty()) return false
-        val keys = if (platform == "linux") setOf("platform", "host", "identity", "pidNsInode")
-            else setOf("platform", "host", "identity")
-        if (namespace.keys().asSequence().any { it !in keys }) return false
+    private fun validNamespace(reader: JsonReader): Boolean {
+        if (reader.peek() == JsonToken.NULL) {
+            reader.nextNull()
+            return true
+        }
+        var platform: String? = null
+        var identity: String? = null
+        val keys = hashSetOf<String>()
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val key = reader.nextName()
+            if (!keys.add(key)) return false
+            val value = reader.stringValue() ?: return false
+            when (key) {
+                "platform" -> platform = value
+                "identity" -> identity = value
+                "host", "pidNsInode" -> if (value.isEmpty()) return false
+                else -> return false
+            }
+        }
+        reader.endObject()
+        if ("host" !in keys || ("pidNsInode" in keys) != (platform == "linux")) return false
         return when (platform) {
-            "linux" -> uuid.matches(identity) &&
-                (namespace.opt("pidNsInode") as? String)?.isNotEmpty() == true
-            "darwin" -> uuid.matches(identity)
-            "win32" -> Regex("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{7}Z").matches(identity)
-            "freebsd" -> Regex("[a-f0-9]{32}").matches(identity)
+            "linux", "darwin" -> identity != null && uuid.matches(identity)
+            "win32" -> identity == null || windowsBootId.matches(identity)
+            "freebsd" -> identity != null && freebsdBootId.matches(identity)
             else -> false
         }
     }
 
-    private fun validPayload(raw: String, kind: String): Int? {
-        val payload = JSONObject(raw)
-        if (payload.keys().asSequence().any { it !in payloadKeys }) return null
-        val pid = positiveInteger(payload.opt("pid"), Int.MAX_VALUE.toLong())?.toInt() ?: return null
-        if (payload.opt("configPath") != CONFIG_PATH) return null
-        val createdAt = payload.opt("createdAt") as? String ?: return null
-        if (runCatching { Instant.parse(createdAt) }.isFailure) return null
-        if (payload.has("startTime") && positiveInteger(payload.opt("startTime"), MAX_SAFE_INTEGER) == null) return null
-        if (payload.has("role")) {
-            val role = payload.opt("role") as? String ?: return null
-            if (role !in roles) return null
+    // Android's JSONObject accepts duplicate names and trailing input. Reject ambiguity before
+    // probing any PID, including when the SDK supplied both child and CLI parent identities.
+    private fun validPayload(raw: String, kind: String): Int? = JsonReader(StringReader(raw)).use { reader ->
+        var pid: Int? = null
+        var role: String? = null
+        val keys = hashSetOf<String>()
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val key = reader.nextName()
+            if (!keys.add(key)) return null
+            when (key) {
+                "pid" -> pid = reader.integer(1, Int.MAX_VALUE.toLong())?.toInt() ?: return null
+                "configPath" -> if (reader.stringValue() != CONFIG_PATH) return null
+                "createdAt" -> Instant.parse(reader.stringValue() ?: return null)
+                "startTime" -> if (reader.integer(1, MAX_SAFE_INTEGER) == null) return null
+                "parentPid" -> if (reader.integer(1, Int.MAX_VALUE.toLong()) == null) return null
+                "parentStartTime", "pidNsInitStartTicks" -> if (reader.integer(0, MAX_SAFE_INTEGER) == null) return null
+                "role" -> role = reader.stringValue()?.takeIf { it in roles } ?: return null
+                "startupPhase" -> if (reader.stringValue() != "starting") return null
+                "stateDir" -> if (reader.stringValue() != STATE_DIR) return null
+                "ownerId" -> if (reader.stringValue().isNullOrEmpty()) return null
+                "stateOwnerKind" -> if (reader.stringValue() != "schema") return null
+                "cronOwnerProjection" -> if (reader.stringValue() != "dynamic-default-v1") return null
+                "port" -> if (reader.integer(1, 65535) == null) return null
+                "processNamespace" -> if (!validNamespace(reader)) return null
+                "machineIdentity" -> if (reader.peek() == JsonToken.NULL) reader.nextNull()
+                    else if (!machineIdentity.matches(reader.stringValue() ?: return null)) return null
+                else -> return null
+            }
         }
-        if (payload.has("stateDir") && payload.opt("stateDir") != STATE_DIR) return null
-        if (payload.has("ownerId") && (payload.opt("ownerId") as? String)?.isNotEmpty() != true) return null
-        if (kind == "state-owner" && (!payload.has("ownerId") || payload.opt("stateDir") != STATE_DIR)) return null
-        if (payload.has("stateOwnerKind") && payload.opt("stateOwnerKind") != "schema") return null
-        if (payload.has("cronOwnerProjection") && payload.opt("cronOwnerProjection") != "dynamic-default-v1") return null
-        if (payload.has("port") && positiveInteger(payload.opt("port"), 65535) == null) return null
-        if (payload.has("processNamespace") && !validNamespace(payload.opt("processNamespace"))) return null
-        return pid
+        reader.endObject()
+        if (reader.peek() != JsonToken.END_DOCUMENT || "configPath" !in keys || "createdAt" !in keys) return null
+        if (kind == "state-owner" && ("ownerId" !in keys || "stateDir" !in keys)) return null
+        if ("startupPhase" in keys && role != "gateway") return null
+        if ("parentStartTime" in keys && "parentPid" !in keys) return null
+        pid
     }
 
     fun capture(rootfsDir: File, uid: Int, foreignPrivateOwner: ((Int, String) -> Boolean)?): JSONObject? {
@@ -269,14 +303,22 @@ const sameSnapshot = (current, expected) => current &&
   snapshotFields.every(key => current[key] === expected[key]);
 const integer = (value, max = Number.MAX_SAFE_INTEGER) =>
   Number.isSafeInteger(value) && value > 0 && value <= max;
+const ticks = value => Number.isSafeInteger(value) && value >= 0;
 const keys = new Set(["pid", "ownerId", "stateOwnerKind", "cronOwnerProjection", "createdAt",
-  "configPath", "port", "role", "stateDir", "startTime", "processNamespace"]);
+  "startupPhase", "configPath", "port", "role", "stateDir", "startTime", "parentPid",
+  "parentStartTime", "processNamespace", "pidNsInitStartTicks", "machineIdentity"]);
 function valid(payload, kind) {
   return payload && typeof payload === "object" && !Array.isArray(payload) &&
     Object.keys(payload).every(key => keys.has(key)) && integer(payload.pid, 2147483647) &&
     payload.configPath === CONFIG_PATH && typeof payload.createdAt === "string" &&
     Number.isFinite(Date.parse(payload.createdAt)) &&
     (payload.startTime === undefined || integer(payload.startTime)) &&
+    (payload.startupPhase === undefined || payload.startupPhase === "starting" && payload.role === "gateway") &&
+    (payload.parentPid === undefined || integer(payload.parentPid, 2147483647)) &&
+    (payload.parentStartTime === undefined || payload.parentPid !== undefined && ticks(payload.parentStartTime)) &&
+    (payload.pidNsInitStartTicks === undefined || ticks(payload.pidNsInitStartTicks)) &&
+    (payload.machineIdentity === undefined || payload.machineIdentity === null ||
+      typeof payload.machineIdentity === "string" && /^[a-f0-9]{64}$/.test(payload.machineIdentity)) &&
     (payload.stateDir === undefined || payload.stateDir === STATE_DIR) &&
     (payload.ownerId === undefined || typeof payload.ownerId === "string" && payload.ownerId.length > 0) &&
     (kind !== "state-owner" || payload.stateDir === STATE_DIR && typeof payload.ownerId === "string") &&
@@ -287,10 +329,13 @@ function foreignOwner(pid) {
   try { process.kill(pid, 0); return false; }
   catch (error) { return error.code === "EPERM"; }
 }
+const unsignedId = value => typeof value === "string" &&
+  /^(?:0|[1-9]\d{0,19})$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
 const entries = proof.locks.map(entry => {
   if (!entry || allowed.get(entry.path) !== entry.kind || typeof entry.raw !== "string" ||
       Buffer.byteLength(entry.raw, "utf8") < 1 || Buffer.byteLength(entry.raw, "utf8") > MAX_BYTES ||
-      !["dev", "ino", "mtimeNs"].every(key => typeof entry[key] === "string" && /^\d+$/.test(entry[key]))) {
+      !unsignedId(entry.dev) || !unsignedId(entry.ino) ||
+      typeof entry.mtimeNs !== "string" || !/^(?:0|-?[1-9]\d*)$/.test(entry.mtimeNs)) {
     throw new Error("Gateway recovery contains an unsupported lock proof");
   }
   const payload = JSON.parse(entry.raw);

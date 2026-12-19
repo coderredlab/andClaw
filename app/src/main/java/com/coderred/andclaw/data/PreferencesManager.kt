@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.coderred.andclaw.proroot.ExecutionRuntime
+import com.coderred.andclaw.proroot.OpenClawAuthProfileStore
 import com.coderred.andclaw.proroot.OpenClawCodexModelScope
 import com.coderred.andclaw.proroot.OpenClawModelCatalogReader
 import com.coderred.andclaw.proroot.ProrootManager
@@ -93,15 +94,28 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 internal var gitHubCopilotEnvProvider: () -> Map<String, String> = { System.getenv() }
 
 internal fun hasGitHubCopilotEnvAuth(env: Map<String, String> = gitHubCopilotEnvProvider()): Boolean =
-    listOf("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN").any { !env[it].isNullOrBlank() }
+    !env["COPILOT_GITHUB_TOKEN"].isNullOrBlank()
+
+private val envSecretName = Regex("[A-Z][A-Z0-9_]{0,127}")
 
 internal fun hasOpenClawSecretRef(profile: org.json.JSONObject, key: String): Boolean {
     return when (val rawValue = profile.opt(key)) {
-        is String -> rawValue.trim().isNotBlank()
+        is String -> {
+            val ref = rawValue.trim()
+            when {
+                ref.startsWith("\${") && ref.endsWith('}') -> envSecretName.matches(ref.substring(2, ref.lastIndex))
+                ref.startsWith('$') -> envSecretName.matches(ref.substring(1))
+                else -> false
+            }
+        }
         is org.json.JSONObject -> {
             val source = rawValue.optString("source").trim()
             val id = rawValue.optString("id").trim()
-            source.isNotBlank() && id.isNotBlank()
+            when (source) {
+                "env" -> envSecretName.matches(id)
+                "file", "exec" -> id.isNotBlank()
+                else -> false
+            }
         }
         else -> false
     }
@@ -331,31 +345,10 @@ class PreferencesManager(private val context: Context) {
     private fun hasGitHubCopilotAuthProfile(snapshot: Preferences? = null): Boolean {
         if (hasGitHubCopilotEnvAuth()) return true
 
-        val cachedAuthenticated = snapshot?.get(KEY_GITHUB_COPILOT_AUTHENTICATED) == true
-        val rootfsDir = java.io.File(context.filesDir, "rootfs")
-        if (!rootfsDir.exists()) return cachedAuthenticated
-
-        val authFile = java.io.File(rootfsDir, "root/.openclaw/agents/main/agent/auth-profiles.json")
-        val hasStoredProfile = if (authFile.exists()) {
-            runCatching {
-                val root = org.json.JSONObject(authFile.readText())
-                val profiles = root.optJSONObject("profiles") ?: return@runCatching false
-                val keys = profiles.keys()
-                while (keys.hasNext()) {
-                    val profile = profiles.optJSONObject(keys.next()) ?: continue
-                    if (profile.optString("provider").trim().lowercase() != "github-copilot") continue
-                    val hasInlineToken = profile.optString("token").trim().isNotBlank()
-                    val hasTokenRef = hasOpenClawSecretRef(profile, "tokenRef")
-                    if (hasInlineToken || hasTokenRef) return@runCatching true
-                }
-                false
-            }.getOrDefault(false)
-        } else {
-            false
-        }
-        if (hasStoredProfile) return true
-
-        return cachedAuthenticated
+        return OpenClawAuthProfileStore.hasGitHubCopilotProfile(
+            java.io.File(context.filesDir, "rootfs"),
+            cachedAuthenticated = snapshot?.get(KEY_GITHUB_COPILOT_AUTHENTICATED) == true,
+        )
     }
 
     companion object {

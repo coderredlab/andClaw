@@ -555,7 +555,7 @@ private val OWNERSHIP_EVENTS = setOf(
 )
 private val OWNERSHIP_LOCK_KINDS = setOf("state", "config", "projection", "schema", "unknown")
 private val OWNERSHIP_OPERATIONS = setOf(
-    "openSync", "fstatSync", "statSync", "readSync", "futimesSync", "closeSync",
+    "openSync", "fstatSync", "statSync", "lstatSync", "readSync", "futimesSync", "closeSync",
     "AbortController.abort", "AbortSignal.throwIfAborted", "cancellation",
 )
 private val OWNERSHIP_PHASES = setOf("begin", "end", "error", "issue", "throw", "limited")

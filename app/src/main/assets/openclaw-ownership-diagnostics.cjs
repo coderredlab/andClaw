@@ -29,7 +29,7 @@ if (process.env.ANDCLAW_OPENCLAW_OWNERSHIP_DIAGNOSTICS === '1' &&
   let loggerUnavailable = false;
   const monoMs = () => Number(process.hrtime.bigint() - startMono) / 1e6;
   const errorCode = error => typeof error?.code === 'string' &&
-    /^(?:EACCES|EPERM|ENOENT|EBADF|EIO|EAGAIN|EINTR|ENOSPC|EFBIG|EMFILE|ENFILE|ELOOP|EINVAL)$/.test(error.code)
+    /^(?:EACCES|EPERM|ENOENT|ENOTDIR|ESTALE|EBADF|EIO|EAGAIN|EINTR|ENOSPC|EFBIG|EMFILE|ENFILE|ELOOP|EINVAL)$/.test(error.code)
     ? error.code : 'UNKNOWN';
   const sameIdentity = (a, b) => a.dev === b.dev && a.ino === b.ino;
   function closeOutput() {
@@ -343,17 +343,24 @@ if (process.env.ANDCLAW_OPENCLAW_OWNERSHIP_DIAGNOSTICS === '1' &&
         return { fd };
       });
     };
-    const metadata = stat => ({ dev: String(stat.dev), ino: String(stat.ino), nlink: String(stat.nlink) });
+    // A missing name with throwIfNoEntry: false is a successful call without metadata.
+    const metadata = stat => stat === undefined ? undefined : {
+      dev: String(stat.dev), ino: String(stat.ino), nlink: String(stat.nlink)
+    };
     fs.fstatSync = function(fd, ...args) {
       const info = descriptors.get(fd);
       return info ? stage('fstatSync', { fd, ...info }, () => raw.fstatSync(fd, ...args), metadata)
         : raw.fstatSync(fd, ...args);
     };
-    fs.statSync = function(file, ...args) {
-      const info = targetInfo(file);
-      return info ? stage('statSync', info, () => raw.statSync(file, ...args), metadata)
-        : raw.statSync(file, ...args);
-    };
+    // The SDK checks the named inode with lstat both before and after reading the FD.
+    for (const operation of ['statSync', 'lstatSync']) {
+      const original = raw[operation];
+      fs[operation] = function(file, ...args) {
+        const info = targetInfo(file);
+        return info ? stage(operation, info, () => original(file, ...args), metadata)
+          : original(file, ...args);
+      };
+    }
     fs.readSync = function(fd, ...args) {
       const info = descriptors.get(fd);
       return info ? stage('readSync', { fd, ...info }, () => raw.readSync(fd, ...args), bytes => ({ bytes }))

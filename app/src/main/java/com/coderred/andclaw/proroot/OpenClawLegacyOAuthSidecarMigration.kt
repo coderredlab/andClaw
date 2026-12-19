@@ -1036,10 +1036,11 @@ try {
   }
   const hasSidecars = initialPaths.length > 0 || initialArchives.length > 0;
   if (hasSidecars || oldSettingsProfile) {
-    // The general sqlite-* prefix also matches unrelated snapshot and schema modules.
-    // Only the credential transaction consumes these exports; shared backup above is unconditional.
+    // Since 2026.12.15 the legacy source reader lives in shared-store-bootstrap,
+    // while the credential transaction still comes from sqlite.
     phase = "module-discovery";
-    const sqlite = await loadExports("sqlite-", ["resolveLegacyAuthProfileSourceCandidates", "resolveAuthProfileDatabasePath",
+    const sqlite = await loadExports(["sqlite-", "shared-store-bootstrap-"], [
+      "resolveLegacyAuthProfileSourceCandidates", "resolveAuthProfileDatabasePath",
       "resolveAuthProfileDatabaseOwnerId", "assertAuthProfileStoreAgentOwner", "inspectPersistedAuthProfileStoreRaw",
       "inspectPersistedAuthProfileStateRaw", "inspectPersistedSharedAuthProfileStoreRaw", "inspectPersistedSharedAuthProfileStateRaw",
       "runAuthProfileWriteTransaction", "writePersistedAuthProfileStoreRaw"]);

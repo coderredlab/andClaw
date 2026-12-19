@@ -1,11 +1,13 @@
 package com.coderred.andclaw.proroot
 
-import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import android.os.FileObserver
 import android.os.SystemClock
 import android.system.OsConstants
 import android.util.Log
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteException
+import androidx.sqlite.execSQL
 import com.coderred.andclaw.data.ChannelConfig
 import com.coderred.andclaw.data.GATEWAY_STARTUP_PHASE_TIMEOUT_MS
 import com.coderred.andclaw.data.GatewayLaunchConfigSnapshot
@@ -70,16 +72,29 @@ internal fun dashboardChannelCredentials(config: JSONObject, legacy: ChannelConf
     )
 }
 
-internal fun dashboardPairingChannels(config: JSONObject): List<String> {
-    val channels = config.optJSONObject("channels") ?: return emptyList()
-    val entries = config.optJSONObject("plugins")?.optJSONObject("entries")
-    return listOf("telegram", "discord", "whatsapp").filter { id ->
-        val channel = channels.optJSONObject(id) ?: return@filter false
+internal fun dashboardPairingChannels(config: JSONObject): Map<String, Set<String>> = buildMap {
+    val channels = config.optJSONObject("channels") ?: return@buildMap
+    val plugins = config.optJSONObject("plugins")
+    if (plugins?.optBoolean("enabled", true) == false) return@buildMap
+    val entries = plugins?.optJSONObject("entries")
+    val deny = plugins?.optJSONArray("deny")
+    val allow = plugins?.optJSONArray("allow")
+    for (id in listOf("telegram", "discord", "whatsapp")) {
+        val channel = channels.optJSONObject(id) ?: continue
         if (!channel.optBoolean("enabled", true) ||
-            entries?.optJSONObject(id)?.optBoolean("enabled", true) == false
-        ) return@filter false
-        val accounts = channel.optJSONObject("accounts") ?: return@filter true
-        accounts.keys().asSequence().any { accounts.optJSONObject(it)?.optBoolean("enabled", true) == true }
+            entries?.optJSONObject(id)?.optBoolean("enabled", true) == false ||
+            (deny != null && (0 until deny.length()).any { deny.optString(it).trim() == id }) ||
+            (allow != null && allow.length() > 0 && (0 until allow.length()).none { allow.optString(it).trim() == id })
+        ) continue
+        val accounts = channel.optJSONObject("accounts")
+        val active = if (accounts == null) setOf("default") else buildSet {
+            for (key in accounts.keys()) {
+                if (accounts.optJSONObject(key)?.optBoolean("enabled", true) == true) {
+                    add(key.trim().lowercase())
+                }
+            }
+        }
+        if (active.isNotEmpty()) put(id, active)
     }
 }
 
@@ -1492,7 +1507,7 @@ class ProcessManager(
         private const val TAG = "ProcessManager"
         private const val GATEWAY_PORT = 18789
         private const val DEFAULT_MEMORY_SEARCH_PROVIDER = "auto"
-        private const val OPENCLAW_PATCH_VERSION = "openclaw-patch-v15-cancellation-provenance-diagnostics"
+        private const val OPENCLAW_PATCH_VERSION = "openclaw-patch-v16-heartbeat-lstat-diagnostics"
         private const val OPENCLAW_STARTUP_MAINTENANCE_VERSION = "v8"
         private const val OPENCLAW_DOCTOR_ACCOUNT_MAINTENANCE_VERSION = "v9"
         private const val OPENCLAW_STARTUP_MAINTENANCE_MARKER =
@@ -1503,8 +1518,12 @@ class ProcessManager(
             "root/.andclaw-startup-doctor-profile.cjs"
         private const val OPENCLAW_STARTUP_DOCTOR_PROFILE_GUEST_PATH =
             "/root/.andclaw-startup-doctor-profile.cjs"
+        private const val TRACE_NUMBER = """[0-9]+(?:\.[0-9]+)?"""
         private val OPENCLAW_STARTUP_DOCTOR_PHASE_PATTERN = Regex(
-            """^\[gateway] startup trace: (doctor\.(?:maintenance\.(?:begin|preserve-original-state|finish|release)|config-flow|database-preflight|contributions|maintenance-ready)|cli\.bootstrap\.(?:state-schema|config-snapshot|legacy-state-migrations)) ([0-9]+(?:\.[0-9]+)?)ms total=[0-9.]+ms start=[0-9.]+ms$""",
+            """^\[gateway] startup trace: (doctor\.(?:maintenance\.(?:begin|preserve-original-state|finish|release)|config-flow|database-preflight|contributions|maintenance-ready)|cli\.bootstrap\.(?:state-schema|config-snapshot|legacy-state-migrations)) """ +
+                """($TRACE_NUMBER)ms total=${TRACE_NUMBER}ms start=${TRACE_NUMBER}ms""" +
+                """(?: rssMb=$TRACE_NUMBER heapUsedMb=$TRACE_NUMBER workers=[0-9]+ workerHeapSamples=[0-9]+/[0-9]+""" +
+                """(?: workerHeapMb=$TRACE_NUMBER workerHeapSource=cached)?)?$""",
         )
         private const val OPENCLAW_EXEC_APPROVALS_LEGACY_PATH =
             "root/.openclaw/exec-approvals.json"
@@ -1781,7 +1800,7 @@ class ProcessManager(
     private val _pairingRequests = MutableStateFlow<List<PairingRequest>>(emptyList())
     val pairingRequests: StateFlow<List<PairingRequest>> = _pairingRequests.asStateFlow()
 
-    private var pairingFileObserver: FileObserver? = null
+    private var pairingFileObservers = emptyList<FileObserver>()
     private var pairingRefreshSignals: Channel<Unit>? = null
     private var pairingRefreshJob: Job? = null
     private var lastChannelConfig: ChannelConfig = ChannelConfig()
@@ -3632,7 +3651,7 @@ class ProcessManager(
             if (inheritPrimaryAgentModelFromDefaults(agents)) changed = true
 
             // OpenRouter 모델 등록:
-            // 내장 모델(레거시 레지스트리에서 식별)은 compat 설정 포함 정확한 정의를 갖고 있으므로
+            // 내장 모델은 compat 설정을 포함한 정확한 정의를 갖고 있으므로
             // 커스텀 등록으로 덮어쓰면 안 된다. 비내장 모델만 models.json에 등록.
             if (apiProvider == "openrouter") {
                 val modelEntriesById = normalizedSelectedEntries.associateBy { it.id }
@@ -4393,7 +4412,7 @@ class ProcessManager(
     }
 
     /**
-     * OpenClaw의 내장 OpenRouter 모델 ID 목록을 레지스트리 파일에서 추출한다.
+     * 현재 번들 카탈로그를 우선하고 구형 설치에서는 레지스트리를 사용한다.
      * 내장 모델은 ModelRegistry에서 compat 설정까지 포함된 정확한 정의를 갖고 있으므로
      * 커스텀 등록으로 덮어쓰면 안 된다.
      */
@@ -5073,46 +5092,38 @@ class ProcessManager(
         cacheDir.listFiles()?.forEach { if (it.name != ".cache-version") it.deleteRecursively() }
         versionFile.writeText(OPENCLAW_PATCH_VERSION)
     }
-    private fun SQLiteDatabase.hasTable(tableName: String): Boolean =
-        rawQuery(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            arrayOf(tableName),
-        ).use { it.moveToFirst() }
 
-    private fun SQLiteDatabase.readAgentSchemaVersion(): Int? =
-        rawQuery(
+    private fun SQLiteConnection.readAgentSchemaVersion(): Int? =
+        prepare(
             """
             SELECT schema_version
             FROM schema_meta
             WHERE meta_key = 'primary' AND role = 'agent'
             """.trimIndent(),
-            null,
         ).use { cursor ->
-            if (!cursor.moveToFirst()) return null
+            if (!cursor.step()) return null
             val value = cursor.getInt(0)
-            if (cursor.moveToNext()) return null
+            if (cursor.step()) return null
             value
         }
 
-    private fun SQLiteDatabase.readParticipantColumnShape(tableName: String): List<List<Any>> =
-        rawQuery("PRAGMA table_info(\"$tableName\")", null).use { cursor ->
+    private fun SQLiteConnection.readParticipantColumnShape(tableName: String): List<List<Any>> =
+        prepare("SELECT name, type, pk FROM pragma_table_info(?) ORDER BY cid").use { cursor ->
+            cursor.bindText(1, tableName)
             buildList {
-                val nameIndex = cursor.getColumnIndexOrThrow("name")
-                val typeIndex = cursor.getColumnIndexOrThrow("type")
-                val primaryKeyIndex = cursor.getColumnIndexOrThrow("pk")
-                while (cursor.moveToNext()) {
+                while (cursor.step()) {
                     add(
                         listOf(
-                            cursor.getString(nameIndex),
-                            cursor.getString(typeIndex).uppercase(),
-                            cursor.getInt(primaryKeyIndex),
+                            cursor.getText(0),
+                            cursor.getText(1).uppercase(),
+                            cursor.getInt(2),
                         ),
                     )
                 }
             }
         }
 
-    private fun SQLiteDatabase.hasIdentityParticipantColumnShape(tableName: String): Boolean =
+    private fun SQLiteConnection.hasIdentityParticipantColumnShape(tableName: String): Boolean =
         readParticipantColumnShape(tableName) == listOf(
             listOf("session_key", "TEXT", 1),
             listOf("identity_namespace", "TEXT", 2),
@@ -5131,26 +5142,18 @@ class ProcessManager(
 
     internal fun stageOpenClawIdentityParticipantsForMigrationIfNeeded(): Boolean {
         val databaseFile = File(prorootManager.rootfsDir, OPENCLAW_AGENT_DATABASE_PATH)
-        if (!databaseFile.isFile) return false
+        if (OpenClawSqlite.isMissing(databaseFile)) return false
 
         var stagedRows = 0L
         var stagedFromVersion = 0
-        SQLiteDatabase.openDatabase(
-            databaseFile.path,
-            null,
-            SQLiteDatabase.OPEN_READWRITE,
-        ).use { database ->
-            database.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+        OpenClawSqlite.write(databaseFile) { database ->
             if (database.hasTable(OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE)) {
                 invalidateOpenClawStartupMaintenanceMarkerForParticipantStaging()
                 return false
             }
             if (!database.hasTable("session_participants")) return false
 
-            val userVersion = database.rawQuery("PRAGMA user_version", null).use { cursor ->
-                if (!cursor.moveToFirst()) return false
-                cursor.getInt(0)
-            }
+            val userVersion = database.scalarLong("PRAGMA user_version").toInt()
             val schemaVersion = database.readAgentSchemaVersion() ?: return false
             if (
                 userVersion >= OPENCLAW_AGENT_IDENTITY_SCHEMA_VERSION &&
@@ -5178,17 +5181,10 @@ class ProcessManager(
                 return false
             }
 
-            stagedRows = database.rawQuery(
-                "SELECT COUNT(*) FROM session_participants",
-                null,
-            ).use { cursor ->
-                check(cursor.moveToFirst())
-                cursor.getLong(0)
-            }
+            stagedRows = database.scalarLong("SELECT COUNT(*) FROM session_participants")
             stagedFromVersion = userVersion
             invalidateOpenClawStartupMaintenanceMarkerForParticipantStaging()
-            database.beginTransaction()
-            try {
+            database.writeTransaction {
                 database.execSQL(
                     """
                     CREATE TABLE $OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE AS
@@ -5203,9 +5199,6 @@ class ProcessManager(
                     """.trimIndent(),
                 )
                 database.execSQL("DROP TABLE session_participants")
-                database.setTransactionSuccessful()
-            } finally {
-                database.endTransaction()
             }
         }
 
@@ -5218,22 +5211,14 @@ class ProcessManager(
 
     internal fun restoreStagedOpenClawIdentityParticipantsIfNeeded(): Boolean {
         val databaseFile = File(prorootManager.rootfsDir, OPENCLAW_AGENT_DATABASE_PATH)
-        if (!databaseFile.isFile) return false
+        if (OpenClawSqlite.isMissing(databaseFile)) return false
 
         var restoredRows = 0L
-        SQLiteDatabase.openDatabase(
-            databaseFile.path,
-            null,
-            SQLiteDatabase.OPEN_READWRITE,
-        ).use { database ->
-            database.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+        OpenClawSqlite.write(databaseFile) { database ->
             if (!database.hasTable(OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE)) return false
             if (!database.hasTable("session_participants")) return false
 
-            val userVersion = database.rawQuery("PRAGMA user_version", null).use { cursor ->
-                if (!cursor.moveToFirst()) return false
-                cursor.getInt(0)
-            }
+            val userVersion = database.scalarLong("PRAGMA user_version").toInt()
             val schemaVersion = database.readAgentSchemaVersion() ?: return false
             if (
                 userVersion < OPENCLAW_AGENT_IDENTITY_SCHEMA_VERSION ||
@@ -5243,26 +5228,13 @@ class ProcessManager(
                 return false
             }
 
-            val destinationRows = database.rawQuery(
-                "SELECT COUNT(*) FROM session_participants",
-                null,
-            ).use { cursor ->
-                check(cursor.moveToFirst())
-                cursor.getLong(0)
-            }
+            val destinationRows = database.scalarLong("SELECT COUNT(*) FROM session_participants")
             check(destinationRows == 0L) {
                 "OpenClaw created participant rows before andClaw could restore staged data."
             }
-            restoredRows = database.rawQuery(
-                "SELECT COUNT(*) FROM $OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE",
-                null,
-            ).use { cursor ->
-                check(cursor.moveToFirst())
-                cursor.getLong(0)
-            }
+            restoredRows = database.scalarLong("SELECT COUNT(*) FROM $OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE")
 
-            database.beginTransaction()
-            try {
+            database.writeTransaction {
                 database.execSQL(
                     """
                     INSERT INTO session_participants (
@@ -5283,20 +5255,11 @@ class ProcessManager(
                     FROM $OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE
                     """.trimIndent(),
                 )
-                val insertedRows = database.rawQuery(
-                    "SELECT COUNT(*) FROM session_participants",
-                    null,
-                ).use { cursor ->
-                    check(cursor.moveToFirst())
-                    cursor.getLong(0)
-                }
+                val insertedRows = database.scalarLong("SELECT COUNT(*) FROM session_participants")
                 check(insertedRows == restoredRows) {
                     "OpenClaw participant restore count mismatch: expected $restoredRows, got $insertedRows."
                 }
                 database.execSQL("DROP TABLE $OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE")
-                database.setTransactionSuccessful()
-            } finally {
-                database.endTransaction()
             }
         }
 
@@ -5306,12 +5269,8 @@ class ProcessManager(
 
     private fun hasStagedOpenClawIdentityParticipants(): Boolean {
         val databaseFile = File(prorootManager.rootfsDir, OPENCLAW_AGENT_DATABASE_PATH)
-        if (!databaseFile.isFile) return false
-        return SQLiteDatabase.openDatabase(
-            databaseFile.path,
-            null,
-            SQLiteDatabase.OPEN_READONLY,
-        ).use { it.hasTable(OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE) }
+        if (OpenClawSqlite.isMissing(databaseFile)) return false
+        return OpenClawSqlite.read(databaseFile) { it.hasTable(OPENCLAW_AGENT_PARTICIPANTS_STAGING_TABLE) }
     }
 
     internal fun buildOpenClawStartupMaintenanceEnv(): Map<String, String> = buildMap {
@@ -6345,7 +6304,7 @@ class ProcessManager(
             if (channels.isEmpty()) return@withContext emptyList()
             OpenClawChannelPairing.list(database, channels)?.let { return@withContext it }
             val results = mutableListOf<PairingRequest>()
-            for (channel in channels) {
+            for ((channel, accounts) in channels) {
                 try {
                     val file = File(credentialsDir, "$channel-pairing.json")
                     if (!file.exists()) continue
@@ -6355,6 +6314,8 @@ class ProcessManager(
                         val req = requests.getJSONObject(i)
                         val code = req.optString("code", "")
                         val meta = req.optJSONObject("meta")
+                        val account = meta?.optString("accountId").orEmpty().trim().lowercase().ifBlank { "default" }
+                        if (account !in accounts) continue
                         val username = meta?.optString("name", "") ?: meta?.optString("tag", "") ?: ""
                         if (code.isNotBlank()) {
                             results.add(PairingRequest(channel = channel, code = code, username = username))
@@ -6462,12 +6423,12 @@ class ProcessManager(
     }
 
     private fun startPairingObserver() {
-        if (pairingFileObserver != null) return
+        if (pairingFileObservers.isNotEmpty()) return
         val owner = scope ?: return
         val database = OpenClawChannelPairing.database(prorootManager.rootfsDir)
         val canonical = try {
             OpenClawChannelPairing.usesDatabase(database)
-        } catch (e: android.database.sqlite.SQLiteException) {
+        } catch (e: SQLiteException) {
             Log.w("ProcessManager", "Cannot inspect pairing database; watching for recovery", e)
             true
         }
@@ -6479,7 +6440,7 @@ class ProcessManager(
             for (signal in updates) {
                 try {
                     _pairingRequests.value = listPairingRequests()
-                } catch (e: android.database.sqlite.SQLiteException) {
+                } catch (e: SQLiteException) {
                     Log.w("ProcessManager", "Cannot read pending channel pairing requests", e)
                 }
                 // All shared DB writes touch the WAL. Coalesce bursts into one pending read.
@@ -6496,24 +6457,34 @@ class ProcessManager(
         }
 
         val eventMask = FileObserver.MODIFY or FileObserver.CREATE or FileObserver.DELETE or FileObserver.MOVED_TO
-        pairingFileObserver = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            object : FileObserver(dir, eventMask) {
-                override fun onEvent(event: Int, path: String?) = changed(path)
+        fun observe(directory: File, onChange: (String?) -> Unit): FileObserver =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                object : FileObserver(directory, eventMask) {
+                    override fun onEvent(event: Int, path: String?) = onChange(path)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                object : FileObserver(directory.absolutePath, eventMask) {
+                    override fun onEvent(event: Int, path: String?) = onChange(path)
+                }
             }
-        } else {
-            @Suppress("DEPRECATION")
-            object : FileObserver(dir.absolutePath, eventMask) {
-                override fun onEvent(event: Int, path: String?) = changed(path)
-            }
-        }.also { it.startWatching() }
+
+        // A web channel or account toggle need not write to the pairing database.
+        pairingFileObservers = listOf(
+            observe(dir, ::changed),
+            observe(File(prorootManager.rootfsDir, "root/.openclaw")) { path ->
+                if (path == "openclaw.json") updates.trySend(Unit)
+            },
+        )
+        pairingFileObservers.forEach { it.startWatching() }
 
         // 시작 시 한 번 조회
         refreshPairingRequests()
     }
 
     private fun stopPairingObserver() {
-        pairingFileObserver?.stopWatching()
-        pairingFileObserver = null
+        pairingFileObservers.forEach { it.stopWatching() }
+        pairingFileObservers = emptyList()
         pairingRefreshSignals?.close()
         pairingRefreshSignals = null
         pairingRefreshJob?.cancel()

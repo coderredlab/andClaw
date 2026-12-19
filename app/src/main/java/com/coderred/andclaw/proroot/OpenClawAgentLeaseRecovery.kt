@@ -1,13 +1,13 @@
 package com.coderred.andclaw.proroot
 
 import android.content.Context
-import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.util.JsonReader
 import android.util.JsonToken
+import androidx.sqlite.SQLiteConnection
 import java.io.File
 import java.io.IOException
 import java.io.StringReader
@@ -53,13 +53,12 @@ internal object OpenClawAgentLeaseRecovery {
         sampleBootUpperBoundTicks: () -> Long? = ::readBootUpperBoundTicks,
     ): Int {
         val databaseFile = File(rootfsDir.canonicalFile, OPENCLAW_STATE_SQLITE_PATH)
-        if (!databaseFile.isFile || databaseFile != databaseFile.canonicalFile) return 0
+        if (OpenClawSqlite.isMissing(databaseFile) || !databaseFile.isFile || databaseFile != databaseFile.canonicalFile) return 0
 
-        SQLiteDatabase.openDatabase(databaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { database ->
-            database.beginTransaction()
-            try {
+        return OpenClawSqlite.write(databaseFile) { database ->
+            database.writeTransaction {
                 val gatewayLease = if (foreignPrivateOwner != null &&
-                    hasLeaseTable(database, GATEWAY_LEASE_TABLE)
+                    database.hasTable(GATEWAY_LEASE_TABLE)
                 ) {
                     readGatewayLease(database)?.takeIf {
                         foreignPrivateOwner(it.pid, GATEWAY_STATE_PATH)
@@ -67,49 +66,51 @@ internal object OpenClawAgentLeaseRecovery {
                 } else {
                     null
                 }
-                val hasAgentLeases = hasLeaseTable(database, LEASE_TABLE)
+                val hasAgentLeases = database.hasTable(LEASE_TABLE)
                 // Sample only after this held write transaction has snapshotted sqlite_master:
                 // no newer lease can appear while its recovery cutoff is being chosen.
                 val upperBoundTicks = if (hasAgentLeases) sampleBootUpperBoundTicks() else null
                 var deleted = if (hasAgentLeases && upperBoundTicks != null && upperBoundTicks > 0) {
-                    database.compileStatement(DELETE_IMPOSSIBLE_LEASES_SQL).use { statement ->
+                    database.prepare(DELETE_IMPOSSIBLE_LEASES_SQL).use { statement ->
                         statement.bindLong(1, upperBoundTicks)
-                        statement.executeUpdateDelete()
+                        statement.step()
+                        database.scalarLong("SELECT changes()").toInt()
                     }
                 } else {
                     0
                 }
                 if (hasAgentLeases && foreignPrivateOwner != null) {
                     val candidates = mutableListOf<Lease>()
-                    database.rawQuery(
+                    database.prepare(
                         "SELECT lease_id, owner_pid, owner_start_time, path FROM $LEASE_TABLE " +
                             "WHERE typeof(lease_id) = 'text' AND typeof(path) = 'text' " +
                             "AND typeof(owner_pid) = 'integer' AND owner_pid BETWEEN 1 AND $MAX_OWNER_PID " +
                             "AND typeof(owner_start_time) = 'integer' AND owner_start_time > 0",
-                        null,
                     ).use { cursor ->
-                        while (cursor.moveToNext()) {
+                        while (cursor.step()) {
                             val pid = cursor.getInt(1)
-                            val path = cursor.getString(3)
+                            val path = cursor.getText(3)
                             if (foreignPrivateOwner(pid, path)) {
-                                candidates.add(Lease(cursor.getString(0), pid, cursor.getLong(2), path))
+                                candidates.add(Lease(cursor.getText(0), pid, cursor.getLong(2), path))
                             }
                         }
                     }
                     // Finish the cursor before mutating its result set. The transaction still
                     // fences registration, including a new process reusing one of these PIDs.
                     if (candidates.isNotEmpty()) {
-                        database.compileStatement(
+                        database.prepare(
                             "DELETE FROM $LEASE_TABLE WHERE lease_id = ? AND owner_pid = ? " +
                                 "AND owner_start_time = ? AND path = ?",
                         ).use { statement ->
                             for (lease in candidates) {
                                 if (!foreignPrivateOwner(lease.pid, lease.path)) return 0
-                                statement.bindString(1, lease.id)
+                                statement.bindText(1, lease.id)
                                 statement.bindLong(2, lease.pid.toLong())
                                 statement.bindLong(3, lease.startTime)
-                                statement.bindString(4, lease.path)
-                                deleted += statement.executeUpdateDelete()
+                                statement.bindText(4, lease.path)
+                                statement.step()
+                                deleted += database.scalarLong("SELECT changes()").toInt()
+                                statement.reset()
                             }
                         }
                     }
@@ -118,27 +119,25 @@ internal object OpenClawAgentLeaseRecovery {
                     // Recheck native custody after every other callback, then compare every
                     // captured field byte-for-byte. A successor or renewed lease is not ours.
                     if (!foreignPrivateOwner(gatewayLease.pid, GATEWAY_STATE_PATH)) return 0
-                    database.compileStatement(
+                    database.prepare(
                         "DELETE FROM $GATEWAY_LEASE_TABLE WHERE $GATEWAY_LEASE_FILTER " +
                             "AND owner COLLATE BINARY = ? AND payload_json COLLATE BINARY = ? " +
                             "AND expires_at IS ? AND heartbeat_at IS ? " +
                             "AND created_at = ? AND updated_at = ?",
                     ).use { statement ->
-                        statement.bindString(1, gatewayLease.owner)
-                        statement.bindString(2, gatewayLease.payload)
+                        statement.bindText(1, gatewayLease.owner)
+                        statement.bindText(2, gatewayLease.payload)
                         gatewayLease.expiresAt?.let { statement.bindLong(3, it) } ?: statement.bindNull(3)
                         gatewayLease.heartbeatAt?.let { statement.bindLong(4, it) } ?: statement.bindNull(4)
                         statement.bindLong(5, gatewayLease.createdAt)
                         statement.bindLong(6, gatewayLease.updatedAt)
-                        val reclaimed = statement.executeUpdateDelete()
+                        statement.step()
+                        val reclaimed = database.scalarLong("SELECT changes()").toInt()
                         if (reclaimed != 1) return 0
                         deleted += reclaimed
                     }
                 }
-                database.setTransactionSuccessful()
-                return deleted
-            } finally {
-                database.endTransaction()
+                deleted
             }
         }
     }
@@ -206,23 +205,16 @@ internal object OpenClawAgentLeaseRecovery {
         }
     }
 
-    private fun hasLeaseTable(database: SQLiteDatabase, table: String): Boolean =
-        database.rawQuery(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            arrayOf(table),
-        ).use { it.moveToFirst() }
-
-    private fun readGatewayLease(database: SQLiteDatabase): GatewayLease? =
-        database.rawQuery(
+    private fun readGatewayLease(database: SQLiteConnection): GatewayLease? =
+        database.prepare(
             "SELECT owner, payload_json, expires_at, heartbeat_at, created_at, updated_at " +
                 "FROM $GATEWAY_LEASE_TABLE WHERE $GATEWAY_LEASE_FILTER",
-            null,
         ).use { cursor ->
-            if (!cursor.moveToFirst()) return null
-            val payload = cursor.getString(1)
+            if (!cursor.step()) return null
+            val payload = cursor.getText(1)
             val pid = parseGatewayPid(payload) ?: return null
             val lease = GatewayLease(
-                owner = cursor.getString(0),
+                owner = cursor.getText(0),
                 payload = payload,
                 expiresAt = if (cursor.isNull(2)) null else cursor.getLong(2),
                 heartbeatAt = if (cursor.isNull(3)) null else cursor.getLong(3),
@@ -231,7 +223,7 @@ internal object OpenClawAgentLeaseRecovery {
                 pid = pid,
             )
             // A noncanonical schema with duplicate identities is ambiguous, not a candidate.
-            if (cursor.moveToNext()) null else lease
+            if (cursor.step()) null else lease
         }
 
     private fun parseGatewayPid(payload: String): Int? =
