@@ -59,8 +59,8 @@ android {
         applicationId = productionAppId
         minSdk = 26
         targetSdk = 36
-        versionCode = 390
-        versionName = "2.3.83"
+        versionCode = 393
+        versionName = "2.3.86"
         buildConfigField("boolean", "ISOLATED_CODEX_RUNTIME", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

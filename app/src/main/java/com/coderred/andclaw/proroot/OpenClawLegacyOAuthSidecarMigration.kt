@@ -155,6 +155,7 @@ const lockFailureCodes = new Set([...failureCodes, "file_lock_timeout", "file_lo
   "helper-failed", "helper-unavailable", "unsupported-platform", "insecure-permissions", "timeout"]);
 const lockSiteScopes = ["doctor-sqlite-maintenance-lock", "gateway-lock", "gateway-state-owner-record",
   "gateway-state-owner", "gateway-owner-lease", "sqlite-snapshot-source", "sqlite-snapshot-staging",
+  "sqlite-readonly-worker-session",
   "sqlite-readonly-location-cleanup", "sqlite-snapshot-capacity-error", "sqlite-lifecycle-errors", "openclaw-state-read-worker",
   "openclaw-state-worker-context", "openclaw-state-db-readonly", "state-lease-process-owner",
   "openclaw-state-db-schema-version", "openclaw-state-db-fast-path", "node-sqlite",
@@ -204,6 +205,16 @@ function lockFailureGraph(error) {
         if (scope && line > 0 && column > 0) {
           node.site = { scope: root[1] ? "fs-safe-" + scope : scope, line, column }; break;
         }
+      }
+    }
+    // The read-only worker transports its snapshot failure as a plain Error.
+    // Classify only the SDK envelope; never copy worker text or its stderr tail.
+    if (node.site?.scope === "sqlite-readonly-worker-session") {
+      const message = get("message");
+      const prefix = "SQLite read-only worker failed while creating its private snapshot: ";
+      if (typeof message === "string" && message.startsWith(prefix)) {
+        node.snapshot = message === prefix + "staging directory pathname changed" ?
+          "staging-path-mismatch" : "create-failed";
       }
     }
     nodes.push(node);

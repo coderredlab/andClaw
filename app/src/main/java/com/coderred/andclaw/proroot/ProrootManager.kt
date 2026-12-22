@@ -377,7 +377,7 @@ class ProrootManager(
         const val ROOTFS_ASSET = "rootfs.tar.gz.bin"
 
         // Node.js 26 LTS arm64 linux (bundled in assets)
-        const val NODEJS_VERSION = "v26.13.0"
+        const val NODEJS_VERSION = "v26.15.1"
         const val NODEJS_ASSET = "node-arm64.tar.gz.bin"
         const val NODEJS_DIR_NAME = "node-$NODEJS_VERSION-linux-arm64"
 
@@ -1190,6 +1190,20 @@ class ProrootManager(
     private val nativeTrampolinePath: String
         get() = File(context.applicationInfo.nativeLibraryDir, PROROOT_BRIDGE_LIB).absolutePath
 
+    // Doctor publishes hardlinks across directories and then removes staging.
+    // The backing files must outlive both the staging tree and Android's cache.
+    private fun prootLinkDirectory(): String {
+        val root = rootfsDir.toPath()
+        if (Files.isSymbolicLink(root)) throw IOException("Invalid PRoot rootfs")
+        val directory = root.resolve(".proot-l2s")
+        Files.createDirectories(directory)
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+            throw IOException("Invalid PRoot link directory")
+        }
+        Files.setAttribute(directory, "unix:mode", 0x1C0, LinkOption.NOFOLLOW_LINKS)
+        return directory.toString()
+    }
+
     fun buildEnvironment(
         extra: Map<String, String> = emptyMap(),
         runtime: ExecutionRuntime = currentRuntime,
@@ -1204,6 +1218,9 @@ class ProrootManager(
                 put("PROOT_LOADER_32", nativeProotLoader32Path.ifBlank { "$nativeDir/libproot-loader32.so" })
                 put("PLAYWRIGHT_BROWSERS_PATH", File(rootfsDir, "root/.cache/ms-playwright").absolutePath)
                 putAll(extra)
+                put("PROOT_L2S_DIR", prootLinkDirectory())
+                put("PROOT_L2S_RETAINED_ROOT", rootfsDir.canonicalPath + CODEX_PLUGINS_BASE)
+                put("PROOT_ANDROID_PID_SCOPE_COMPAT", "proc-singleton-v1")
             }
         }
         return buildMap {

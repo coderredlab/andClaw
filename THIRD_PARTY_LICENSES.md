@@ -21,6 +21,7 @@ When distributing APK/AAB artifacts, you must comply with each component's licen
   - `libtalloc`: LGPL-3.0-or-later
 - Distribution note:
   - This app may redistribute the legacy Termux `proot` compatibility runtime as `libproot.so`, `libproot-loader.so`, `libproot-loader32.so`, and `libtalloc.so`.
+  - The ARM64 `libproot.so` launcher uses [Termux PRoot 4dba3af](https://github.com/termux/proot/tree/4dba3afbf3a63af89b4d9c1a59bf2bda10f4d10f) with Android `statx`, link storage and PID scope compatibility changes. [Build script and patches](scripts/build-proot.sh) · [PID scope source](scripts/proot/android-pid-scope.c).
   - If these binaries are included in APK/AAB artifacts, keep corresponding source access and license notices available.
 
 ### 3) openclaw (bundled CLI assets)
