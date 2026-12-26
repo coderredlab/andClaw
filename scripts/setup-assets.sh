@@ -560,6 +560,27 @@ NODE
           ln -s ../../../openclaw \"\$plugin_node_modules/openclaw\"
         done
 
+        # OpenClaw는 설치 기록의 integrity/shasum이 레지스트리와 같아야 재설치를 건너뛴다.
+        cat > /tmp/write-andclaw-plugin-registry-dist.cjs <<'NODE'
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+
+const dist = {};
+for (const spec of process.argv.slice(2)) {
+  const { integrity, shasum } = JSON.parse(execFileSync(
+    'npm',
+    ['view', spec, 'dist', '--json'],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+  ));
+  if (!integrity || !shasum) {
+    throw new Error('Registry integrity metadata missing: ' + spec);
+  }
+  dist[spec] = { integrity, shasum };
+}
+fs.writeFileSync('/root/.openclaw/andclaw-bundled-plugins/registry-dist.json', JSON.stringify(dist, null, 2));
+NODE
+        node /tmp/write-andclaw-plugin-registry-dist.cjs \$ANDCLAW_BUNDLED_PLUGINS
+
         cat > /tmp/write-andclaw-plugin-install-records.cjs <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -577,19 +598,31 @@ const { pathToFileURL } = require('node:url');
     { id: 'brave', packageName: '@openclaw/brave-plugin' },
     { id: 'zai', packageName: '@openclaw/zai-provider' },
   ];
+  const registryDist = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'registry-dist.json'), 'utf8'));
+  const installedPackages = JSON.parse(
+    fs.readFileSync(path.join(npmRoot, 'node_modules/.package-lock.json'), 'utf8'),
+  ).packages;
   const installRecords = {};
 
   for (const plugin of plugins) {
     const installPath = path.join(npmRoot, 'node_modules', plugin.packageName);
     const packageJson = JSON.parse(fs.readFileSync(path.join(installPath, 'package.json'), 'utf8'));
+    const spec = plugin.packageName + '@' + packageJson.version;
+    const dist = registryDist[spec];
+    const installed = installedPackages['node_modules/' + plugin.packageName];
+    if (!dist || !installed || installed.integrity !== dist.integrity) {
+      throw new Error('Installed plugin does not match registry integrity: ' + spec);
+    }
     installRecords[plugin.id] = {
       source: 'npm',
-      spec: plugin.packageName + '@' + packageJson.version,
+      spec,
       installPath,
       version: packageJson.version,
       resolvedName: plugin.packageName,
       resolvedVersion: packageJson.version,
-      resolvedSpec: plugin.packageName + '@' + packageJson.version,
+      resolvedSpec: spec,
+      integrity: dist.integrity,
+      shasum: dist.shasum,
       installedAt,
     };
   }

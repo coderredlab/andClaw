@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
+import android.util.Log
 import com.coderred.andclaw.BuildConfig
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarConstants
@@ -53,6 +54,7 @@ internal object IsolatedCodexRuntimeAssets {
     )
     private val soname = Regex("""lib/lib[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}\.so(?:\.[0-9]+(?:t[0-9]+)?)*""")
     private val sha256 = Regex("[0-9a-f]{64}\n")
+    private val retiredGeneration = Regex("""\.{0,2}[0-9a-f]{64}(?:\.publishing)?(?:\.discarded)?""")
     private val loaderEntry = Regex("/opt/$BASE/[0-9a-f]{64}/lib\n")
     private val loaderInclude = Regex("""include\s+/etc/ld\.so\.conf\.d/\*\.conf""")
     private val privateDir = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
@@ -81,6 +83,7 @@ internal object IsolatedCodexRuntimeAssets {
                     }
                 }
                 registerLibraries(root, "/opt/$BASE/$digest/lib\n")
+                discardRetired(root.resolve("opt").resolve(BASE), files.toPath().resolve("isolated-codex-install"), digest)
             }
             "/opt/$BASE/$digest"
         }
@@ -188,8 +191,7 @@ internal object IsolatedCodexRuntimeAssets {
             return
         }
 
-        // Only this name can be abandoned by a dead installer. Admission serializes processes;
-        // never sweep published generations, including after an app update with the same version.
+        // Only this name can be abandoned by a dead installer. Admission serializes processes.
         val stage = state.resolve("pending")
         discardStage(stage)
         Files.createDirectory(stage, privateDir)
@@ -337,6 +339,31 @@ internal object IsolatedCodexRuntimeAssets {
     private fun MessageDigest.hexDigest(): String = digest().toHexString()
 
     private fun syncDirectory(path: Path) = FileChannel.open(path).use { it.force(true) }
+
+    /** Each generation is over 600 MB. Nothing refers to the others once the linker entry names [digest]. */
+    private fun discardRetired(base: Path, state: Path, digest: String) {
+        try {
+            pinned(base, OWNER_RWX) { dir ->
+                val retired = Files.newDirectoryStream(dir).use { entries ->
+                    entries.map { it.fileName.toString() }
+                        .filter { retiredGeneration.matches(it) && digest !in it }
+                }
+                for (name in retired) {
+                    var path = dir.resolve(name)
+                    if (!name.endsWith(".discarded")) {
+                        // A partly deleted tree must never keep a name that publish() would verify.
+                        path = dir.resolve(".$name.discarded")
+                        Files.move(dir.resolve(name), path, ATOMIC_MOVE)
+                    }
+                    discardStage(path)
+                    Files.deleteIfExists(state.resolve("${name.trim('.').substringBefore('.')}.verified"))
+                }
+                if (retired.isNotEmpty()) syncDirectory(dir)
+            }
+        } catch (error: IOException) {
+            Log.w("IsolatedCodexRuntime", "Retired generations were not fully removed", error)
+        }
+    }
 
     private fun discardStage(path: Path) {
         if (Files.notExists(path, NOFOLLOW_LINKS)) return

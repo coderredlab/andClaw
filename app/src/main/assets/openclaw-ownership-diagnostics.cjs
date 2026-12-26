@@ -207,6 +207,18 @@ if (process.env.ANDCLAW_OPENCLAW_OWNERSHIP_DIAGNOSTICS === '1' &&
       } catch (_) { /* Not a native DOMException. */ }
       return types.isNativeError(reason) ? 'error' : type;
     }
+    // OpenClaw 2026.12.21 passes its own fixed AbortError when a scope closes without
+    // a caller reason. Match only that native DOMException, and read its stack only
+    // through V8's shared getter so no accessor on a user-supplied reason can run.
+    // The SDK itself materializes every other scope-close reason right after abort.
+    const nativeStackGetter = Object.getOwnPropertyDescriptor(new DOMException('', 'AbortError'), 'stack')?.get;
+    function isDefaultReason(reason, frames) {
+      if (reason === undefined) return true;
+      if (frames[0].module !== 'async-work-scope' || reasonCategory(reason) !== 'abort-error') return false;
+      const stack = Object.getOwnPropertyDescriptor(reason, 'stack');
+      return typeof nativeStackGetter === 'function' && stack?.get === nativeStackGetter &&
+        Reflect.apply(nativeStackGetter, reason, []) === 'AbortError: This operation was aborted';
+    }
     function stateFor(signal) {
       let state = signalStates.get(signal);
       if (!state && nextSignalId < Number.MAX_SAFE_INTEGER) {
@@ -247,7 +259,7 @@ if (process.env.ANDCLAW_OPENCLAW_OWNERSHIP_DIAGNOSTICS === '1' &&
             if (!Reflect.apply(signalAborted, signal, [])) {
               const state = stateFor(signal);
               if (state) {
-                const reasonKind = arguments[0] === undefined ? 'default' : 'explicit';
+                const reasonKind = isDefaultReason(arguments[0], frames) ? 'default' : 'explicit';
                 state.issuance = { signalId: state.signalId, issuedMonoMs: monoMs(), frames,
                   stage: stage(frames), reasonKind,
                   reasonCategory: reasonKind === 'default' ? 'abort-error' : reasonCategory(arguments[0]) };

@@ -2,7 +2,10 @@ package com.coderred.andclaw.proroot
 
 import androidx.sqlite.SQLiteConnection
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 internal object OpenClawPluginInstallStateStore {
@@ -26,7 +29,23 @@ internal object OpenClawPluginInstallStateStore {
     private const val CANONICAL_INSTALLED_PLUGIN_INDEX_KEY = "plugins.installedIndex"
     private const val LEGACY_INSTALLED_PLUGIN_INDEX_TABLE = "installed_plugin_index"
     private const val LEGACY_INSTALLED_PLUGIN_INDEX_KEY = "installed-plugin-index"
+    private const val NPM_PROJECTS_PATH = "root/.openclaw/npm/projects"
     private val managedPluginIds = listOf("whatsapp", "discord", "codex", "brave", "zai")
+
+    // OpenClaw names a project `<package>-<sha256(package) prefix>[__openclaw-generation__g-<key>]`.
+    private val managedNpmProjectName = Regex(
+        "(?:openclaw-whatsapp-290d7f7427|openclaw-discord-c0892df945|openclaw-codex-8902d781d4|" +
+            "openclaw-brave-plugin-11fe9e3aa3|openclaw-zai-provider-aefca72c67)" +
+            "(?:__openclaw-generation__g-[a-f0-9]{16})?",
+    )
+
+    // A finished install renames its mkdtemp stage away, so any left while stopped is debris.
+    private val npmInstallStageName = Regex("\\.openclaw-install-stage-[A-Za-z0-9]{6}")
+
+    // An interrupted reinstall leaves the copy it moved aside as `<project>-<uuid>`.
+    private const val NPM_INSTALL_BACKUPS_DIR = ".openclaw-install-backups"
+    private val managedNpmBackupName =
+        Regex(managedNpmProjectName.pattern + "-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
     fun mergeBundledInstallRecords(
         rootfsDir: File,
@@ -42,7 +61,7 @@ internal object OpenClawPluginInstallStateStore {
                 return mergeCanonicalInstalledPluginIndex(
                     db = db,
                     row = canonicalRow,
-                    template = template,
+                    template = withLocalRecordsForDisabledPlugins(rootfsDir, template),
                     nowEpochMs = nowEpochMs,
                 )
             }
@@ -63,7 +82,50 @@ internal object OpenClawPluginInstallStateStore {
         }
     }
 
-    fun buildInitializationScript(): String = """
+    /**
+     * `openclaw update plugins` runs after every gateway start and pins only enabled plugins to the
+     * engine's version. A disabled npm record is compared with npm's latest release instead, which
+     * needs a newer engine, so OpenClaw reinstalls the compatible version on every start. A `path`
+     * record keeps the plugin installed and ready to enable but outside npm updates.
+     */
+    private fun withLocalRecordsForDisabledPlugins(rootfsDir: File, template: JSONObject): JSONObject {
+        val disabled = disabledManagedPluginIds(rootfsDir)
+        if (disabled.isEmpty()) return template
+        return JSONObject(template.toString()).apply {
+            val records = optJSONObject("installRecords") ?: return@apply
+            for (id in disabled) {
+                val record = records.optJSONObject(id) ?: continue
+                records.put(
+                    id,
+                    JSONObject().put("source", "path")
+                        .put("sourcePath", record.getString("installPath"))
+                        .put("installPath", record.getString("installPath"))
+                        .put("version", record.opt("version"))
+                        .put("installedAt", record.opt("installedAt")),
+                )
+            }
+        }
+    }
+
+    /** Mirrors the explicit-off rules of OpenClaw's `resolveEffectiveEnableState`. */
+    private fun disabledManagedPluginIds(rootfsDir: File): List<String> {
+        val config = try {
+            readJsonObject(File(rootfsDir, "root/.openclaw/openclaw.json"))
+        } catch (_: JSONException) {
+            null // An engine reinstall must still work with a config that only OpenClaw can repair.
+        } ?: return emptyList()
+        val plugins = config.optJSONObject("plugins")
+        val channels = config.optJSONObject("channels")
+        val deny = plugins?.optJSONArray("deny")
+        val denied = (0 until (deny?.length() ?: 0)).map { deny!!.optString(it).trim().lowercase() }
+        return managedPluginIds.filter { id ->
+            plugins?.opt("enabled") == false || id in denied ||
+                plugins?.optJSONObject("entries")?.optJSONObject(id)?.opt("enabled") == false ||
+                channels?.optJSONObject(id)?.opt("enabled") == false
+        }
+    }
+
+    fun buildInitializationScript(rootfsDir: File): String = """
         import fs from "node:fs";
         import path from "node:path";
         import { pathToFileURL } from "node:url";
@@ -95,16 +157,19 @@ internal object OpenClawPluginInstallStateStore {
           "andclaw-bundled-plugins/install-records.json"), "utf8"));
         const installRecords = {...await readRecords({stateDir})};
         const ids = ["whatsapp", "discord", "codex", "brave", "zai"];
+        const disabled = ${JSONArray(disabledManagedPluginIds(rootfsDir))};
         for (const id of ids) {
           const record = template.installRecords?.[id];
           if (!record) throw new Error("Bundled plugin install record missing: " + id);
-          installRecords[id] = record;
+          const {installPath, version, installedAt} = record;
+          installRecords[id] = disabled.includes(id)
+            ? {source: "path", sourcePath: installPath, installPath, version, installedAt} : record;
         }
         await refresh({reason: "source-changed", installRecords, stateDir});
         const consumed = await readRecords({stateDir});
         for (const id of ids) {
           if (consumed[id]?.installPath !== installRecords[id].installPath ||
-              consumed[id]?.resolvedVersion !== installRecords[id].resolvedVersion) {
+              consumed[id]?.version !== installRecords[id].version) {
             throw new Error("Canonical plugin install record verification failed: " + id);
           }
         }
@@ -152,6 +217,16 @@ internal object OpenClawPluginInstallStateStore {
         return mergedPlugins
     }
 
+    // OpenClaw drops the version pin from `spec` after confirming the same artifact.
+    // The resolved spec, version and integrity still have to match.
+    private fun sameInstalledArtifact(installed: JSONObject?, bundled: JSONObject): Boolean {
+        if (installed == null) return false
+        fun artifact(record: JSONObject) = JSONObject(record.toString()).apply {
+            if (optString("spec") == optString("resolvedName")) put("spec", optString("resolvedSpec"))
+        }
+        return jsonValuesEqual(artifact(installed), artifact(bundled))
+    }
+
     private fun mergeCanonicalInstalledPluginIndex(
         db: SQLiteConnection,
         row: CanonicalInstalledPluginIndexRow,
@@ -179,7 +254,7 @@ internal object OpenClawPluginInstallStateStore {
         var bindingsUnchanged = true
         for (pluginId in managedPluginIds) {
             val record = templateRecords.optJSONObject(pluginId) ?: continue
-            if (!jsonValuesEqual(installRecords.opt(pluginId), record) ||
+            if (!sameInstalledArtifact(installRecords.optJSONObject(pluginId), record) ||
                 templateState.rootDirs[pluginId] == null ||
                 beforeState.rootDirs[pluginId] != templateState.rootDirs[pluginId]) {
                 bindingsUnchanged = false
@@ -295,6 +370,35 @@ internal object OpenClawPluginInstallStateStore {
         )
     }
 
+
+    /**
+     * npm copies of andClaw-managed plugins that neither the canonical index nor the config uses,
+     * and the staging directories of installs that died before finishing.
+     * OpenClaw only collects generations it superseded itself, so copies orphaned by
+     * [mergeBundledInstallRecords] would otherwise stay on the device forever.
+     */
+    fun reclaimableNpmProjects(rootfsDir: File): List<String> {
+        val index = readSharedStateIndex(File(rootfsDir, OPENCLAW_STATE_SQLITE_PATH)) ?: return emptyList()
+        val config = File(rootfsDir, "root/.openclaw/openclaw.json")
+        val references = index.installRecords.toString() + index.plugins.toString() +
+            if (config.isFile) config.readText() else ""
+        fun unreferenced(directory: File, ownedName: Regex): List<String> {
+            if (!Files.isDirectory(directory.toPath(), LinkOption.NOFOLLOW_LINKS)) return emptyList()
+            return directory.listFiles().orEmpty()
+                .filter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+                .map { it.name }
+                .filter { name ->
+                    ownedName.matches(name) &&
+                        !Regex(Regex.escape(name) + "(?!__openclaw-generation__)").containsMatchIn(references)
+                }
+                .sorted()
+        }
+        val projects = File(rootfsDir, NPM_PROJECTS_PATH)
+        return unreferenced(projects, managedNpmProjectName) +
+            unreferenced(projects, npmInstallStageName) +
+            unreferenced(File(projects, NPM_INSTALL_BACKUPS_DIR), managedNpmBackupName)
+                .map { "$NPM_INSTALL_BACKUPS_DIR/$it" }
+    }
 
     fun readDiagnostic(rootfsDir: File): Diagnostic? {
         val templateFile = File(rootfsDir, BUNDLED_INSTALLS_TEMPLATE_PATH)

@@ -183,6 +183,12 @@ class ProrootManager(
             }
         }
 
+    /** A store left pending by a killed writer refuses every guest launch, so
+     * recover it before the first command. Never converts a legacy store. */
+    internal fun recoverPendingNativeHardlinkMetadata() {
+        if (hasNativeInodeV4()) reconcileNativeHardlinkMetadata(ExecutionRuntime.PROROOT)
+    }
+
     internal fun nativeHardlinkCompatibleRuntime(runtime: ExecutionRuntime): ExecutionRuntime =
         if (runtime == ExecutionRuntime.PROOT && hasNativeInodeV4()) ExecutionRuntime.PROROOT else runtime
 
@@ -419,6 +425,20 @@ class ProrootManager(
             get() = if (IsolatedCodexRuntimeAssets.enabled) "workspace-write" else "danger-full-access"
         const val OPENCLAW_OWNERSHIP_DIAGNOSTICS_GUEST_PATH =
             "/root/.andclaw-openclaw-ownership-diagnostics.cjs"
+        private const val CODEX_APP_SERVER_LISTEN_ARGS = "app-server --listen stdio://"
+
+        /**
+         * OpenClaw가 Codex 실행 파일을 검증할 때 NODE_OPTIONS의 --require를 거절하므로 Codex에는 넘기지 않는다.
+         * Codex가 실행하는 셸의 Node에는 여전히 호환 패치가 필요해서 셸 환경에만 다시 넣는다.
+         */
+        val codexAppServerArgs: List<String>
+            get() = buildList {
+                if (!IsolatedCodexRuntimeAssets.enabled) {
+                    add("-c")
+                    add("shell_environment_policy.set.NODE_OPTIONS=--require=/root/.openclaw-patch.js")
+                }
+                addAll(CODEX_APP_SERVER_LISTEN_ARGS.split(" "))
+            }
         const val CODEX_RUST_LOG_PATH = "/root/.openclaw/agents/main/agent/codex-home/codex-rust.log"
         const val CODEX_RUST_LOG_FILTER =
             "info,codex_api::endpoint::responses=debug,codex_api::sse::responses=debug,codex_app_server=debug"
@@ -529,6 +549,10 @@ class ProrootManager(
     }
 
     val codexAppServerBin: String get() = resolveCodexPaths().bin
+
+    /** OpenClaw는 셸 스크립트 실행기를 검증할 수 없어서 게시된 Codex 실행 파일을 직접 지정한다. */
+    private val codexAppServerCommand: String
+        get() = if (IsolatedCodexRuntimeAssets.enabled) OPENCLAW_CODEX_APP_SERVER_WRAPPER else codexAppServerBin
     val codexAppServerPathDir: String get() = resolveCodexPaths().pathDir
 
     internal fun prepareIsolatedCodexRuntime(): String? =
@@ -1161,8 +1185,10 @@ class ProrootManager(
                 "export RUST_LOG='$CODEX_RUST_LOG_FILTER' && " +
                 "export RUST_BACKTRACE=1 && " +
                 "export PATH=$codexAppServerPathDir:/usr/local/bin:/usr/bin:/bin && " +
-                "export OPENCLAW_CODEX_APP_SERVER_BIN=$OPENCLAW_CODEX_APP_SERVER_WRAPPER && " +
-                "export OPENCLAW_CODEX_APP_SERVER_ARGS='app-server --listen stdio://' && " +
+                "export OPENCLAW_CODEX_APP_SERVER_BIN=$codexAppServerCommand && " +
+                "export OPENCLAW_CODEX_APP_SERVER_ARGS='${codexAppServerArgs.joinToString(" ")}' && " +
+                "if [ -z \"\${CODEX_CA_CERTIFICATE:-}\" ] && [ -z \"\${SSL_CERT_FILE:-}\" ]; then " +
+                "export CODEX_CA_CERTIFICATE=/etc/ssl/certs/ca-certificates.crt; fi && " +
                 "export OPENCLAW_CODEX_APP_SERVER_MODE=yolo && " +
                 "export OPENCLAW_CODEX_APP_SERVER_APPROVAL_POLICY=never && " +
                 "export OPENCLAW_CODEX_APP_SERVER_SANDBOX=$codexAppServerSandbox && " +

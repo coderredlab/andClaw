@@ -8,6 +8,7 @@ import android.util.Log
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.execSQL
+import com.coderred.andclaw.BuildConfig
 import com.coderred.andclaw.data.ChannelConfig
 import com.coderred.andclaw.data.GATEWAY_STARTUP_PHASE_TIMEOUT_MS
 import com.coderred.andclaw.data.GatewayLaunchConfigSnapshot
@@ -1507,9 +1508,10 @@ class ProcessManager(
         private const val TAG = "ProcessManager"
         private const val GATEWAY_PORT = 18789
         private const val DEFAULT_MEMORY_SEARCH_PROVIDER = "auto"
-        private const val OPENCLAW_PATCH_VERSION = "openclaw-patch-v16-heartbeat-lstat-diagnostics"
+        private const val OPENCLAW_PATCH_VERSION = "openclaw-patch-v18-codex-stderr-log-limit"
         private const val OPENCLAW_STARTUP_MAINTENANCE_VERSION = "v8"
         private const val OPENCLAW_DOCTOR_ACCOUNT_MAINTENANCE_VERSION = "v9"
+        private const val STARTUP_STORAGE_RECLAIM_BUDGET_MS = 60_000L
         private const val OPENCLAW_STARTUP_MAINTENANCE_MARKER =
             "root/.openclaw/.andclaw-startup-maintenance"
         private const val OPENCLAW_DOCTOR_COMPLETION_OUTPUT_LINE = "Doctor complete."
@@ -1545,7 +1547,6 @@ class ProcessManager(
         private const val CODEX_APP_SERVER_MODE = "yolo"
         private const val CODEX_APP_SERVER_APPROVAL_POLICY = "never"
         private const val CODEX_APP_SERVER_TRANSPORT = "stdio"
-        private val CODEX_APP_SERVER_ARGS = listOf("app-server", "--listen", "stdio://")
         private val ANDCLAW_TRUSTED_OPENCLAW_PLUGIN_IDS = listOf(
             "anthropic",
             "browser",
@@ -2445,14 +2446,15 @@ class ProcessManager(
                     put("PROROOT_STUB_LOG", prorootGatewayLog)
                     put("PROROOT_STUB_BLOCK_TARGET_SECCOMP", "1")
                     put("PROROOT_STUB_PRESERVE_SIGSEGV", "1")
-                    put("OPENCLAW_CODEX_APP_SERVER_BIN", ProrootManager.OPENCLAW_CODEX_APP_SERVER_WRAPPER)
+                    put("PROROOT_NO_NEW_PRIVS", "1")
+                    put("OPENCLAW_CODEX_APP_SERVER_BIN", ensureCodexAppServerCommand())
                     put("OPENCLAW_CODEX_APP_SERVER_MODE", CODEX_APP_SERVER_MODE)
                     put("OPENCLAW_CODEX_APP_SERVER_APPROVAL_POLICY", CODEX_APP_SERVER_APPROVAL_POLICY)
                     put("OPENCLAW_CODEX_APP_SERVER_SANDBOX", ProrootManager.codexAppServerSandbox)
                     if (isolatedCodexRuntime != null) put("ANDCLAW_CODEX_VM_RUNTIME", isolatedCodexRuntime)
                     put(
                         "OPENCLAW_CODEX_APP_SERVER_ARGS",
-                        CODEX_APP_SERVER_ARGS.joinToString(" "),
+                        ProrootManager.codexAppServerArgs.joinToString(" "),
                     )
 
                     putAll(
@@ -4339,14 +4341,21 @@ class ProcessManager(
             appServer.put("transport", CODEX_APP_SERVER_TRANSPORT)
             changed = true
         }
-        val resolvedCodexCommand = ensureCodexAppServerDiagnosticsWrapper()
+        val resolvedCodexCommand = ensureCodexAppServerCommand()
         if (appServer.optString("command", "").trim() != resolvedCodexCommand) {
             appServer.put("command", resolvedCodexCommand)
             changed = true
         }
-        if (!jsonArrayStringListEquals(appServer.optJSONArray("args"), CODEX_APP_SERVER_ARGS)) {
-            appServer.put("args", JSONArray(CODEX_APP_SERVER_ARGS))
+        if (!jsonArrayStringListEquals(appServer.optJSONArray("args"), ProrootManager.codexAppServerArgs)) {
+            appServer.put("args", JSONArray(ProrootManager.codexAppServerArgs))
             changed = true
+        }
+        if (!IsolatedCodexRuntimeAssets.enabled) {
+            val clearEnv = appServer.optJSONArray("clearEnv") ?: JSONArray()
+            if ((0 until clearEnv.length()).none { clearEnv.optString(it).trim() == "NODE_OPTIONS" }) {
+                appServer.put("clearEnv", clearEnv.put("NODE_OPTIONS"))
+                changed = true
+            }
         }
         if (appServer.optString("mode", "").trim().lowercase() != CODEX_APP_SERVER_MODE) {
             appServer.put("mode", CODEX_APP_SERVER_MODE)
@@ -5550,7 +5559,7 @@ class ProcessManager(
             ".andclaw-plugin-index-", ".mjs", File(prorootManager.rootfsDir, "root"),
         )
         try {
-            script.writeText(OpenClawPluginInstallStateStore.buildInitializationScript())
+            script.writeText(OpenClawPluginInstallStateStore.buildInitializationScript(prorootManager.rootfsDir))
             val result = prorootManager.executeWithResult(
                 command = "export NODE_OPTIONS='--require /root/.openclaw-patch.js' && " +
                     "${ProrootManager.OPENCLAW_NODE_BIN} '/root/${script.name}' 2>&1",
@@ -5573,6 +5582,21 @@ class ProcessManager(
             addLog("[andClaw] Initialized bundled plugin records in canonical SQLite.")
         } finally {
             script.delete()
+        }
+    }
+
+    /** App updates that keep the engine never reach the installer's cleanup, so startup runs it too. */
+    private fun reclaimOpenClawStorage(runtime: ExecutionRuntime, startupLifetime: StartupCommandLifetime?) {
+        try {
+            OpenClawStorageCleaner(prorootManager, BuildConfig.VERSION_CODE) { addLog("[andClaw] $it") }
+                .reclaim(runtime, startupLifetime, budgetMs = STARTUP_STORAGE_RECLAIM_BUDGET_MS)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (unconfirmed: StartupCommandTerminationException) {
+            throw unconfirmed
+        } catch (error: Exception) {
+            startupLifetime?.ensureActive()
+            addLog("[andClaw] WARNING: Storage cleanup failed: ${error.javaClass.simpleName}: ${error.message}")
         }
     }
 
@@ -5629,6 +5653,7 @@ class ProcessManager(
         if (needsPluginIndexInitialization) {
             initializeOpenClawPluginIndex(runtime, startupLifetime)
         }
+        reclaimOpenClawStorage(runtime, startupLifetime)
         if (markerFile.isFile && markerFile.readText().trim() == expectedMarker) return
 
         if (
@@ -5762,6 +5787,11 @@ class ProcessManager(
         }
     }
 
+    private fun ensureCodexAppServerCommand(): String {
+        val wrapper = ensureCodexAppServerDiagnosticsWrapper()
+        return if (IsolatedCodexRuntimeAssets.enabled) wrapper else prorootManager.codexAppServerBin
+    }
+
     internal fun ensureCodexAppServerDiagnosticsWrapper(): String {
         val wrapperPath = ProrootManager.OPENCLAW_CODEX_APP_SERVER_WRAPPER
         val wrapperFile = File(prorootManager.rootfsDir, wrapperPath.removePrefix("/"))
@@ -5829,6 +5859,7 @@ class ProcessManager(
             !existingPatch.contains("dns.setServers") ||
             !existingPatch.contains("andclawRecordHttpMetric") ||
             !existingPatch.contains("codex-http-metrics.jsonl") ||
+            !existingPatch.contains("andclawTeeCodexStderr") ||
             existingPatch.contains("scheduleCodexAppServerPrewarm") ||
             existingPatch.contains("OPENCLAW_PREWARM_CODEX_APP_SERVER") ||
             existingPatch.contains("openclaw-codex-prewarm") ||
@@ -6006,6 +6037,41 @@ class ProcessManager(
                 appendLine("}")
                 appendLine("try { andclawPatchRequestModule(require('https'), 'https'); } catch (_) {}")
                 appendLine("try { andclawPatchRequestModule(require('http'), 'http'); } catch (_) {}")
+                appendLine()
+                // The gateway starts the published Codex binary directly, so the
+                // bug report's Rust log is copied from the child's stderr here.
+                appendLine("const ANDCLAW_CODEX_RUST_LOG_PATH = '${ProrootManager.CODEX_RUST_LOG_PATH}';")
+                appendLine("function andclawTeeCodexStderr(child) {")
+                appendLine("  var fs0 = require('fs');")
+                appendLine("  var reported = false;")
+                appendLine("  function guarded(write) {")
+                appendLine("    try { write(); } catch (err) {")
+                appendLine("      if (!reported) console.error('[openclaw-patch] Codex log write failed:', err.message);")
+                appendLine("      reported = true;")
+                appendLine("    }")
+                appendLine("  }")
+                appendLine("  guarded(function() {")
+                appendLine("    fs0.mkdirSync(require('path').dirname(ANDCLAW_CODEX_RUST_LOG_PATH), {recursive:true});")
+                appendLine("  });")
+                // Codex stays up for days, so the size is checked on every write.
+                appendLine("  child.stderr.on('data', function(chunk) {")
+                appendLine("    guarded(function() {")
+                appendLine("      if (fs0.existsSync(ANDCLAW_CODEX_RUST_LOG_PATH) &&")
+                appendLine("          fs0.statSync(ANDCLAW_CODEX_RUST_LOG_PATH).size + chunk.length > 1048576) {")
+                appendLine("        fs0.renameSync(ANDCLAW_CODEX_RUST_LOG_PATH, ANDCLAW_CODEX_RUST_LOG_PATH + '.1');")
+                appendLine("      }")
+                appendLine("      fs0.appendFileSync(ANDCLAW_CODEX_RUST_LOG_PATH, chunk);")
+                appendLine("    });")
+                appendLine("  });")
+                appendLine("}")
+                appendLine("var _childProto = require('child_process').ChildProcess.prototype;")
+                appendLine("var _childSpawn = _childProto.spawn;")
+                appendLine("_childProto.spawn = function(options) {")
+                appendLine("  var result = _childSpawn.apply(this, arguments);")
+                appendLine("  if (result === 0 && this.stderr && options && String(options.file).endsWith('/codex') &&")
+                appendLine("      Array.isArray(options.args) && options.args.includes('app-server')) andclawTeeCodexStderr(this);")
+                appendLine("  return result;")
+                appendLine("};")
                 appendLine()
                 appendLine("const fs = require('fs');")
                 appendLine("const path = require('path');")

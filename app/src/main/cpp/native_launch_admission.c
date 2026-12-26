@@ -299,6 +299,10 @@ Java_com_coderred_andclaw_proroot_NativeStartupBridge_nativeRunWorker(
     phase = "bridge-resume-timer";
     if (timer_settime(resume_timer, TIMER_ABSTIME, &expiry, NULL) != 0) goto finished;
     result = run_inherited(admission, pidfd, thread_fds, thread_count, argv, trace, sizeof(detail));
+    /* A helper that dies right after sending STOP can be reaped before the stop
+     * takes effect. No new STOP can follow the reap, and generating SIGCONT
+     * discards a pending one, so the timer is never deleted under a stopped group. */
+    kill(owner, SIGCONT);
     phase = NULL;
 finished:
     if (trace && phase) snprintf(detail, sizeof(detail), "andclaw-worker %s %d\n", phase, errno);

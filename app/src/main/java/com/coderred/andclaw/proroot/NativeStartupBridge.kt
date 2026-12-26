@@ -67,6 +67,7 @@ internal object NativeInodeWorkerDiagnostic {
         "inode-reconcile-lifetime-unknown", "inode-reconcile-inode",
         "inode-reconcile-witness",
         "inode-reconcile-lifetime", "inode-reconcile-exchange", "inode-reconcile-durability",
+        "inode-pending-layout", "inode-pending-store", "inode-pending-workspace", "inode-pending-commit",
     )
     private val record = Regex("""andclaw-worker ([a-z-]+) ([0-9]{1,3})""")
 

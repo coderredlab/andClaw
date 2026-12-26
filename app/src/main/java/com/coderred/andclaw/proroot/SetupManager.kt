@@ -19,16 +19,22 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InputStreamReader
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
 import kotlin.coroutines.coroutineContext
 
@@ -354,12 +360,29 @@ class SetupManager(
         log("   Configuration complete")
     }
 
+    private fun deleteTreeWithoutFollowingLinks(target: File) {
+        if (!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        Files.walkFileTree(target.toPath(), object : SimpleFileVisitor<Path>() {
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                Files.delete(file)
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                if (exc != null) throw exc
+                Files.delete(dir)
+                return FileVisitResult.CONTINUE
+            }
+        })
+    }
+
     // ── Step 4: assets 에서 Node.js 추출 ──
 
     private suspend fun extractNodeJsFromAssets() {
         updateStep(SetupStep.EXTRACTING_NODEJS, 0.26f)
         log(">> Installing Node.js ${ProrootManager.NODEJS_VERSION} (bundled assets)...")
         nodeVersionFile.delete()
+        nodeCleanNpmFile.delete()
 
         // 추출 (strip-components=1 로 node-v22.x/ 프리픽스 제거)
         updateStep(SetupStep.EXTRACTING_NODEJS, 0.30f)
@@ -367,6 +390,9 @@ class SetupManager(
 
         val usrLocal = File(prorootManager.rootfsDir, "usr/local")
         usrLocal.mkdirs()
+        // Extraction only overlays files. Nested packages left by an older npm shadow
+        // the new ones and break every npm command, so npm is always replaced whole.
+        deleteTreeWithoutFollowingLinks(File(usrLocal, "lib/node_modules/npm"))
 
         tarInstaller.install(
             spec = TarInstallSpec(
@@ -389,6 +415,7 @@ class SetupManager(
 
         saveVersion(nodeVersionFile)
         saveFingerprint(nodeFingerprintFile, ProrootManager.NODEJS_ASSET)
+        nodeCleanNpmFile.writeText("1")
         log("   Node.js installation complete")
         updateStep(SetupStep.EXTRACTING_NODEJS, 0.38f)
     }
@@ -462,6 +489,7 @@ class SetupManager(
         )
 
         mergeBundledOpenClawPluginInstallRecords()
+        reclaimOpenClawStorage(runtime)
         ensureOpenClawExecutable(runtime)
 
         log("   OpenClaw installation complete")
@@ -547,6 +575,8 @@ class SetupManager(
             updateStep(SetupStep.VERIFYING, 0.95f)
             log("   Runtime prepared before OpenClaw verification")
             mergeBundledOpenClawPluginInstallRecords()
+            // Scoped recovery admits only its declared engine cleanup.
+            if (scopedRecovery == null) reclaimOpenClawStorage(runtimeSnapshot)
             ensureOpenClawExecutable(runtimeSnapshot)
             scopedRecovery?.requireActive(prorootManager)
             saveVersion(openclawVersionFile)
@@ -593,6 +623,8 @@ class SetupManager(
         // Export the current metadata before that census, not an old backup.
         if (scopedRecovery != null || runtime == ExecutionRuntime.PROOT) {
             prorootManager.reconcileNativeHardlinkMetadata(ExecutionRuntime.PROOT)
+        } else {
+            prorootManager.recoverPendingNativeHardlinkMetadata()
         }
         val rootfsDir = prorootManager.rootfsDir
         var hasInstallation = false
@@ -667,6 +699,15 @@ class SetupManager(
         // Fresh installs keep the bundled template until stopped-writer startup publishes it
         // through OpenClaw's canonical SQLite writer. Retired JSON is never created or changed.
         log("   OpenClaw bundled plugin records prepared for startup")
+    }
+
+    /** Reclaims storage while the gateway is stopped. The bundled plugins work without it. */
+    internal suspend fun reclaimOpenClawStorage(runtime: ExecutionRuntime) {
+        val lifetime = StartupCommandLifetime().apply {
+            bindJob(checkNotNull(coroutineContext[Job]))
+        }
+        OpenClawStorageCleaner(prorootManager, getAppVersionCode()) { log("   $it") }
+            .reclaim(runtime, lifetime)
     }
 
     private fun logOpenClawSharedPluginRecordMerge(result: OpenClawPluginInstallStateStore.MergeResult) {
@@ -905,6 +946,8 @@ class SetupManager(
         )
     }
 
+    // The app screen and the gateway service both request updates after an app update.
+    // Only one may replace files; the next one re-evaluates what is still required.
     private suspend fun runBundleUpdateWithPolicy(
         onStepChanged: ((SetupStep) -> Unit)? = null,
         timeoutMs: Long,
@@ -913,6 +956,26 @@ class SetupManager(
         allowWhenUpdateNotRequired: Boolean = false,
         includeOpenClawAssetUpdate: Boolean = false,
         forceOpenClawReinstall: Boolean = false,
+    ): BundleUpdateAttemptResult = bundleUpdateMutex.withLock {
+        runExclusiveBundleUpdateWithPolicy(
+            onStepChanged = onStepChanged,
+            timeoutMs = timeoutMs,
+            requestKind = requestKind,
+            beforeUpdate = beforeUpdate,
+            allowWhenUpdateNotRequired = allowWhenUpdateNotRequired,
+            includeOpenClawAssetUpdate = includeOpenClawAssetUpdate,
+            forceOpenClawReinstall = forceOpenClawReinstall,
+        )
+    }
+
+    private suspend fun runExclusiveBundleUpdateWithPolicy(
+        onStepChanged: ((SetupStep) -> Unit)?,
+        timeoutMs: Long,
+        requestKind: BundleUpdateRequestKind,
+        beforeUpdate: (() -> Unit)?,
+        allowWhenUpdateNotRequired: Boolean,
+        includeOpenClawAssetUpdate: Boolean,
+        forceOpenClawReinstall: Boolean,
     ): BundleUpdateAttemptResult = withContext(Dispatchers.IO) {
         val appVersion = getAppVersionCode()
         val runtimeSnapshot = currentConfiguredRuntime()
@@ -1074,6 +1137,8 @@ class SetupManager(
         }
     }
 
+    private val bundleUpdateMutex = Mutex()
+
     // ── 번들 버전 관리 (3분할) ──
 
     private val toolsVersionFile: File
@@ -1087,6 +1152,10 @@ class SetupManager(
 
     private val nodeFingerprintFile: File
         get() = File(prorootManager.rootfsDir, ".node_fingerprint")
+
+    /** Absent on installs whose npm may still mix files from several Node bundles. */
+    private val nodeCleanNpmFile: File
+        get() = File(prorootManager.rootfsDir, ".node_clean_npm")
 
     private val openclawVersionFile: File
         get() = File(prorootManager.rootfsDir, ".bundle_version")
@@ -1167,6 +1236,7 @@ class SetupManager(
 
     private fun shouldExtractNodeJsByMetadata(): Boolean {
         if (!prorootManager.isNodeInstalled) return true
+        if (!nodeCleanNpmFile.isFile) return true
         return isAssetOutdated(
             assetName = ProrootManager.NODEJS_ASSET,
             fingerprintFile = nodeFingerprintFile,

@@ -28,6 +28,7 @@ import com.coderred.andclaw.data.PreferencesManager
 import com.coderred.andclaw.data.SelectedModelConfigEntry
 import com.coderred.andclaw.data.SessionLogEntry
 import com.coderred.andclaw.data.SetupState
+import com.coderred.andclaw.data.StorageUsageReport
 import com.coderred.andclaw.data.GlobalDefaultModelOption
 import com.coderred.andclaw.data.transfer.DefaultSettingsTransferManager
 import com.coderred.andclaw.data.transfer.OpenAiCanonicalTransferMigrationAdapter
@@ -2582,7 +2583,7 @@ class SettingsViewModel(
                 val gatewayLogLines = processManager.logLines.value
                 val attachments = BugReportBundleBuilder.collectSupplementalRuntimeAttachments(
                     prorootManager.rootfsDir, gatewayLogLines,
-                )
+                ) + StorageUsageReport.collect(context)
                 val metadata = BugReportBundleBuilder.collectMetadata(context)
                 val bundle = BugReportBundleBuilder.build(
                     sessionEntries = sessionEntries,
